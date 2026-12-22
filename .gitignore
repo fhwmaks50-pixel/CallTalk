@@ -1,0 +1,17 @@
+# Gradle / Android build output
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+.DS_Store
+
+# Signing keys & secrets — never commit
+*.keystore
+*.jks
+*.pem
+keystore.properties
+
+# Local build / release scratch
+dist/

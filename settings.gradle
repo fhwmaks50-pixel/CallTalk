@@ -1,0 +1,8 @@
+dependencyResolutionManagement {
+    repositories {
+        google { content { includeGroupByRegex 'com[.]android.*|androidx.*|com[.]google[.]android.*|com[.]google[.]firebase.*' } }
+        mavenCentral()
+    }
+}
+rootProject.name='CallTalk'
+include ':app'

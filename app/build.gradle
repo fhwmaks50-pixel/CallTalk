@@ -1,0 +1,57 @@
+apply plugin: 'com.android.application'
+
+def keystoreProps = new Properties()
+def keystorePropsFile = rootProject.file('keystore.properties')
+if (keystorePropsFile.exists()) {
+    keystorePropsFile.withInputStream { keystoreProps.load(it) }
+}
+def releaseStorePath = keystoreProps.getProperty('storeFile') ?: System.getenv('CALLTALK_KEYSTORE')
+
+android {
+    namespace 'kr.hyuni.callbackup'
+    compileSdk 35
+    buildFeatures { buildConfig true }
+    defaultConfig {
+        applicationId 'kr.hyuni.callbackup'
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName '1.0.0'
+    }
+    signingConfigs {
+        if (releaseStorePath != null && !releaseStorePath.trim().isEmpty()) {
+            release {
+                storeFile file(releaseStorePath.trim())
+                storePassword keystoreProps.getProperty('storePassword') ?: System.getenv('CALLTALK_STORE_PASSWORD')
+                keyAlias keystoreProps.getProperty('keyAlias') ?: System.getenv('CALLTALK_KEY_ALIAS')
+                keyPassword keystoreProps.getProperty('keyPassword') ?: System.getenv('CALLTALK_KEY_PASSWORD')
+            }
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+            if (releaseStorePath != null && !releaseStorePath.trim().isEmpty()) {
+                signingConfig signingConfigs.release
+            }
+        }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    lint {
+        checkReleaseBuilds false
+        abortOnError false
+    }
+}
+
+dependencies {
+    implementation 'androidx.work:work-runtime:2.10.0'
+    implementation 'androidx.browser:browser:1.8.0'
+    implementation 'androidx.security:security-crypto:1.1.0-alpha06'
+    implementation 'com.google.android.gms:play-services-auth:21.3.0'
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20240303'
+}
