@@ -36,7 +36,11 @@ final class AiSettingsPanel {
       LINE = 0xffe6eaee,
       GREEN = 0xff1b7a5a;
 
-  static void build(MainActivity host, LinearLayout card) {
+  // v1.0.2: 실제 화면에 표시되는 순서대로 엔진 카드 View 를 돌려준다.
+  // LinkedHashMap key: "gemini" · "deepgram" · "groq" · "openai" · "whisper"(온디바이스).
+  // 튜토리얼 9~13/13 스포트라이트가 이 맵 순서(= 실제 표시 순서)대로 카드 하나씩 짚는다.
+  static LinkedHashMap<String, View> build(MainActivity host, LinearLayout card) {
+    LinkedHashMap<String, View> cardViews = new LinkedHashMap<>();
     host.label(card, "AI 대화 정리 설정");
     host.hint(
         card,
@@ -55,11 +59,14 @@ final class AiSettingsPanel {
               ? true
               : (hasKey.contains(engine) && AiKeys.on(host.p, engine));
       int rank = connected ? onRank++ : -1;
+      View cardView;
       if (EngineSettings.WHISPER.equals(engine)) {
-        card.addView(whisperCard(host, csv, rank, whisperReady, hasKey));
+        cardView = whisperCard(host, csv, rank, whisperReady, hasKey);
       } else {
-        card.addView(engineCard(host, csv, engine, rank, connected, hasKey, whisperReady));
+        cardView = engineCard(host, csv, engine, rank, connected, hasKey, whisperReady);
       }
+      card.addView(cardView);
+      cardViews.put(engine, cardView);
     }
     host.btn(card, "키 발급 안내", false, () -> showKeyGuide(host));
     host.hint(
@@ -73,7 +80,11 @@ final class AiSettingsPanel {
     if (host.p.getLong("enabled", 0) > 0) {
       host.btn(card, "기기 녹음 한 건 골라 대화 정리", false, host::choose);
     }
-    onDeviceSection(host, card);
+    View onDevice = onDeviceSection(host, card);
+    // 온디바이스 엔진 카드가 따로 없을 때(네이티브 엔진 미포함 빌드)는 맨 아래 온디바이스
+    // 관리 섹션을 그 카드 자리로 쓴다.
+    if (!cardViews.containsKey(EngineSettings.WHISPER)) cardViews.put(EngineSettings.WHISPER, onDevice);
+    return cardViews;
   }
 
   static int strong(MainActivity host) {
@@ -365,7 +376,7 @@ final class AiSettingsPanel {
     return box;
   }
 
-  static void onDeviceSection(MainActivity host, LinearLayout card) {
+  static View onDeviceSection(MainActivity host, LinearLayout card) {
     LinearLayout box = new LinearLayout(host);
     box.setOrientation(LinearLayout.VERTICAL);
     box.setBackground(host.bg(host.t.surfaceAlt, 16));
@@ -481,6 +492,7 @@ final class AiSettingsPanel {
     lp.bottomMargin = host.dp(10);
     box.setLayoutParams(lp);
     card.addView(box);
+    return box;
   }
 
   static TextView smallLine(MainActivity host, String text, int color) {

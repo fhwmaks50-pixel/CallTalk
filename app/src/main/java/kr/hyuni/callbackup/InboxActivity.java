@@ -58,11 +58,12 @@ public final class InboxActivity extends ChatBase {
   static final int VOICE = 20;
   static final int SIGN_IN = 11;
   static final int BATTERY = 13;
-  static final int AI_GUIDE = 14;
+  static final int AI_TUTORIAL = 14;
   static final String PREF_BACKUP_WANTED = "firstBackupWanted";
   static final String PREF_BATTERY_ASKED = "batteryOptAsked";
   boolean lastLocalPerm;
-  // v1.0.1: 가짜 데모 화면 위 인터랙티브 튜토리얼(1~9) · 첫 실행 배터리 최적화 제외 창.
+  // v1.0.2: 가짜 데모 화면 위 인터랙티브 튜토리얼(1~8/13) · 첫 실행 배터리 최적화 제외 창.
+  // 8/13 다음 → MainActivity 의 실제 AI 대화 정리 설정 화면에서 9~13/13 스포트라이트.
   Tutorial tutorialRef;
   TutorialDemoView demoScreens;
   View demoOverlay;
@@ -775,9 +776,13 @@ public final class InboxActivity extends ChatBase {
     page.postDelayed(() -> showTutorial(true), 120);
   }
 
-  // ── v1.0.1 인터랙티브 튜토리얼 1~9 (가짜 목록·가짜 대화방 → 9/9 AI 설정) ──
+  // ── v1.0.2 인터랙티브 튜토리얼 1~8/13 (가짜 목록·가짜 대화방 → 8/13 다음 → 실제 AI 설정 9~13/13) ──
 
   void showTutorial(boolean onboarding) {
+    showTutorial(onboarding, 0);
+  }
+
+  void showTutorial(boolean onboarding, int startIndex) {
     if (tutorialShowing || isFinishing() || isDestroyed() || pendingAiOnboarding) return;
     if (vault != null && onboarding && vault.p.getBoolean("onboardingDone", false)) return;
     ViewGroup content = findViewById(android.R.id.content);
@@ -785,21 +790,39 @@ public final class InboxActivity extends ChatBase {
     // 가짜 화면이 떠 있는 동안에도 실제 목록·백업·전사·요약은 뒤에서 계속 돈다.
     kickBackground();
     removeDemo();
+    removeDemoOverlay();
     demoScreens = new TutorialDemoView(this);
     demoOverlay = demoScreens.root;
     content.addView(demoOverlay, new FrameLayout.LayoutParams(-1, -1));
     List<Tutorial.Step> steps = buildTutorialSteps(demoScreens, onboarding);
+    Tutorial.Options opt = new Tutorial.Options();
+    opt.startIndex = Math.max(0, Math.min(startIndex, steps.size() - 1));
+    opt.displayOffset = 0;
+    opt.displayTotal = TutorialDemo.STEP_COUNT; // 1~13 전체 단계 번호
+    opt.endLabel = "다음"; // 8/13 다음 → 9/13 실제 설정 화면
+    opt.onEndNext = () -> openAiTutorial(onboarding);
     tutorialShowing = true;
-    tutorialRef = Tutorial.show(this, steps, () -> onTutorialClosed(onboarding));
+    tutorialRef = Tutorial.show(this, steps, () -> onTutorialClosed(onboarding), opt);
     if (tutorialRef == null) {
       tutorialShowing = false;
       removeDemo();
+      removeDemoOverlay();
     }
+  }
+
+  void removeDemoOverlay() {
+    if (demoOverlay != null && demoOverlay.getParent() instanceof ViewGroup) {
+      try {
+        ((ViewGroup) demoOverlay.getParent()).removeView(demoOverlay);
+      } catch (Exception ignored) {
+      }
+    }
+    demoOverlay = null;
   }
 
   List<Tutorial.Step> buildTutorialSteps(final TutorialDemoView demo, final boolean onboarding) {
     List<Tutorial.Step> steps = new ArrayList<>();
-    // 1/9 ~ 4/9: 가짜 통화 목록
+    // 1/13 ~ 4/13: 가짜 통화 목록
     steps.add(
         new Tutorial.Step(
             demo.tools,
@@ -824,7 +847,7 @@ public final class InboxActivity extends ChatBase {
             demo::showList,
             true,
             null));
-    // 4/9: 구멍(가짜 대화방 1줄)을 직접 탭하거나 다음을 누르면 5/9 가짜 대화방으로 자연스럽게 전환
+    // 4/13: 구멍(가짜 대화방 1줄)을 직접 탭하거나 다음을 누르면 5/13 가짜 대화방으로 자연스럽게 전환
     steps.add(
         new Tutorial.Step(
             demo.focusRow,
@@ -835,7 +858,7 @@ public final class InboxActivity extends ChatBase {
             () -> {
               if (tutorialRef != null) tutorialRef.goTo(4);
             }));
-    // 5/9 ~ 8/9: 가짜 대화방
+    // 5/13 ~ 8/13: 가짜 대화방
     steps.add(
         new Tutorial.Step(
             demo.bubbleTap,
@@ -868,15 +891,6 @@ public final class InboxActivity extends ChatBase {
             demo::showRoom,
             true,
             null));
-    // 9/9: 중간 확인 시트 없이 곧바로 AI 방식 선택 & API 설정(AiSettingsPanel) 화면으로 넘어간다.
-    steps.add(
-        new Tutorial.Step(
-            null,
-            AiGuide.TITLE,
-            AiGuide.INTRO,
-            () -> openAiGuide(onboarding),
-            false,
-            null));
     return steps;
   }
 
@@ -899,14 +913,19 @@ public final class InboxActivity extends ChatBase {
     demoScreens = null;
   }
 
-  // 9/9: 실제 AiSettingsPanel(MainActivity 의 aiGuide 화면)을 9/9 안내·장단점 카드와 함께 연다.
-  void openAiGuide(boolean onboarding) {
+  // 8/13 다음: 별도 aiGuide 화면 대신 실제 설정 > 환경 설정 > AI 대화 정리 설정 화면을 열고
+  // 그 위에서 9~13/13 카드별 스포트라이트를 이어서 보여 준다.
+  void openAiTutorial(boolean onboarding) {
     pendingAiOnboarding = onboarding && vault != null && !vault.p.getBoolean("onboardingDone", false);
     dismissTutorialOverlay();
     removeDemo();
+    kickBackground();
     try {
       startActivityForResult(
-          new Intent(this, MainActivity.class).putExtra("aiGuide", true), AI_GUIDE);
+          new Intent(this, MainActivity.class)
+              .putExtra("aiTutorial", true)
+              .putExtra("aiTutorialOnboarding", pendingAiOnboarding),
+          AI_TUTORIAL);
     } catch (Exception e) {
       boolean wasOnboarding = pendingAiOnboarding;
       pendingAiOnboarding = false;
@@ -925,7 +944,15 @@ public final class InboxActivity extends ChatBase {
     revealRealList();
   }
 
-  void onAiGuideClosed(boolean wasOnboarding) {
+  // MainActivity 의 9~13/13 스포트라이트에서 돌아왔을 때.
+  //  - 9/13 에서 '이전' → 8/13 가짜 대화방으로 복귀
+  //  - 13/13 완료·건너뛰기 → 온보딩 완료 저장 후 이미 불러와 둔 실제 최신순 목록을 바로 보여 준다.
+  void onAiTutorialClosed(boolean wasOnboarding, Intent data) {
+    if (data != null && data.getBooleanExtra("tutorialBack", false)) {
+      pendingAiOnboarding = false; // 다시 8/13 부터 이어 간다(온보딩은 아직 끝나지 않음)
+      showTutorial(wasOnboarding, TutorialDemo.DEMO_STEPS - 1);
+      return;
+    }
     if (wasOnboarding && vault != null) {
       vault.p.edit().putBoolean("onboardingDone", true).apply();
       kickBackground();
@@ -1112,10 +1139,10 @@ public final class InboxActivity extends ChatBase {
       onBatteryGateReturn();
       return;
     }
-    if (code == AI_GUIDE) {
+    if (code == AI_TUTORIAL) {
       boolean wasOnboarding = pendingAiOnboarding;
       pendingAiOnboarding = false;
-      onAiGuideClosed(wasOnboarding);
+      onAiTutorialClosed(wasOnboarding, data);
       return;
     }
     if (code == SIGN_IN) {

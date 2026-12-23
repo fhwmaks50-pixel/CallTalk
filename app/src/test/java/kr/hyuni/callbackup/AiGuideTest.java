@@ -19,9 +19,7 @@ public class AiGuideTest {
 
   @Test
   public void copyMatchesConfirmedWording() {
-    assertEquals("AI 방식 선택 & API 설정", AiGuide.TITLE);
-    assertEquals(
-        "원하는 방식을 고르고 API 키를 등록해 두면 통화 요약과 대화 정리를 쓸 수 있어요.", AiGuide.INTRO);
+    assertEquals("AI 대화 정리 설정", AiGuide.TITLE);
     List<AiGuide.Card> cards = AiGuide.cards(false, false);
 
     AiGuide.Card gemini = AiGuide.find(cards, AiGuide.GEMINI);
@@ -56,6 +54,17 @@ public class AiGuideTest {
   }
 
   @Test
+  public void stepBodyIsProsThenCons() {
+    for (AiGuide.Card c : AiGuide.cards(true, true)) {
+      String body = AiGuide.stepBody(c);
+      assertTrue(body.startsWith("장점 · " + c.pros));
+      assertTrue(body.contains("\n단점 · " + c.cons));
+    }
+    AiGuide.Card whisper = AiGuide.find(AiGuide.cards(false, false), AiGuide.WHISPER);
+    assertTrue(AiGuide.stepBody(whisper).endsWith(whisper.note));
+  }
+
+  @Test
   public void onDeviceNoteReflectsMissingNativeEngineHonestly() {
     AiGuide.Card neither =
         AiGuide.find(AiGuide.cards(false, false), AiGuide.WHISPER);
@@ -71,11 +80,21 @@ public class AiGuideTest {
   }
 
   @Test
+  public void tourIsThirteenStepsWithFiveAiCards() {
+    // 1~8/13 가짜 화면 + 9~13/13 실제 AI 대화 정리 설정 카드 5개 = 13.
+    assertEquals(13, TutorialDemo.DEMO_STEPS + AiGuide.STEP_COUNT);
+    assertEquals(TutorialDemo.STEP_COUNT, TutorialDemo.DEMO_STEPS + AiGuide.STEP_COUNT);
+    assertEquals(5, AiGuide.STEP_COUNT);
+  }
+
+  @Test
   public void forbiddenPhraseIsNeverPresent() {
-    StringBuilder all = new StringBuilder(AiGuide.TITLE).append(AiGuide.INTRO).append(AiGuide.PANEL_HINT);
+    StringBuilder all = new StringBuilder(AiGuide.TITLE);
     for (AiGuide.Card c : AiGuide.cards(false, false)) {
       all.append(c.name).append(c.pros).append(c.cons).append(c.note == null ? "" : c.note);
+      all.append(AiGuide.stepBody(c));
     }
     assertFalse(all.toString().contains("뒤에서" + " 진행"));
+    assertFalse(all.toString().contains("뒤에서" + " 진행 중" + "이에요"));
   }
 }

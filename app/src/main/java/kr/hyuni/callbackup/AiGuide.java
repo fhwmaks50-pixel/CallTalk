@@ -2,23 +2,24 @@ package kr.hyuni.callbackup;
 
 import java.util.*;
 
-// v1.0.1: 인터랙티브 튜토리얼 9/9 "AI 방식 선택 & API 설정" 화면의 안내 문구와
-// 방식별 장단점 요약 카드. 실제 엔진 구성(EngineSettings·SpeechEngines·LocalModel)과
-// 사실이 맞도록 쓰고, 순수 자바라 단위 테스트로 문구를 검증한다.
+// v1.0.2: 인터랙티브 튜토리얼 9~13/13(실제 설정 > 환경 설정 > AI 대화 정리 설정 화면의
+// 엔진 카드별 스포트라이트)에 쓰는 안내 문구. 별도 aiGuide 화면은 없앴고, 이 문구만
+// 실제 AiSettingsPanel 카드 위에 하나씩 띄운다.
+// 실제 엔진 구성(EngineSettings·SpeechEngines·LocalModel)과 사실이 맞도록 쓰고,
+// 순수 자바라 단위 테스트로 문구를 검증한다.
 final class AiGuide {
   private AiGuide() {}
 
-  static final String TITLE = "AI 방식 선택 & API 설정";
-  static final String INTRO =
-      "원하는 방식을 고르고 API 키를 등록해 두면 통화 요약과 대화 정리를 쓸 수 있어요.";
-  static final String PANEL_HINT =
-      "아래에서 원하는 방식의 API 키를 붙여넣고 저장을 누르면 바로 준비가 끝나요.";
+  static final String TITLE = "AI 대화 정리 설정";
 
   static final String GEMINI = "gemini",
       DEEPGRAM = "deepgram",
       GROQ = "groq",
       OPENAI = "openai",
       WHISPER = "whisper";
+
+  // 엔진 카드 5개 = 튜토리얼 9~13/13 다섯 단계.
+  static final int STEP_COUNT = 5;
 
   static final class Card {
     final String id, name, badge, pros, cons, note;
@@ -95,5 +96,22 @@ final class AiGuide {
     if (cards == null || id == null) return null;
     for (Card c : cards) if (id.equals(c.id)) return c;
     return null;
+  }
+
+  static String prosLine(Card c) {
+    return "장점 · " + c.pros;
+  }
+
+  static String consLine(Card c) {
+    return "단점 · " + c.cons;
+  }
+
+  // 스포트라이트 설명 카드 본문: 장점 · ... / 단점 · ... (+ 온디바이스 한 줄 안내).
+  static String stepBody(Card c) {
+    if (c == null) return "";
+    StringBuilder b = new StringBuilder();
+    b.append(prosLine(c)).append('\n').append(consLine(c));
+    if (c.note != null && !c.note.isEmpty()) b.append('\n').append(c.note);
+    return b.toString();
   }
 }

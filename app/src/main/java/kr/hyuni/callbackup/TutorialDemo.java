@@ -1,7 +1,8 @@
 package kr.hyuni.callbackup;
 
 // v1.0.1: 인터랙티브 튜토리얼이 실제 통화 목록·대화 대신 보여 주는 100% 가상 데모 데이터와
-// 1~8단계 안내 문구. 실제 사용자 이름·번호·통화 내용은 절대 넣지 않는다.
+// 1~8/13단계 안내 문구. 실제 사용자 이름·번호·통화 내용은 절대 넣지 않는다.
+// v1.0.2: 9~13/13 은 실제 AI 대화 정리 설정 화면 위 카드별 스포트라이트(AiGuide)로 이어진다.
 // 순수 자바(안드로이드 API 없음)라 단위 테스트로 검증한다.
 final class TutorialDemo {
   private TutorialDemo() {}
@@ -29,7 +30,7 @@ final class TutorialDemo {
     new Call("치과 예약", false, "23.12.14  16:02", "다음 주 화요일 오전 10시 정기 검진 예약 안내드려요.")
   };
 
-  // 3/9(이름+AI 마크)와 4/9(대화방 들어가기)에서 비추는 가상 행.
+  // 3/13(이름+AI 마크)와 4/13(대화방 들어가기)에서 비추는 가상 행.
   static final String FOCUS_CALL = "열쇠 수리점";
 
   static final String ROOM_NAME = "열쇠 수리점";
@@ -57,7 +58,7 @@ final class TutorialDemo {
     new Bubble(true, "00:11", "네, 바로 문자로 보내 드릴게요.")
   };
 
-  // 1~8단계 제목·본문(9/9는 AiGuide.TITLE / AiGuide.INTRO).
+  // 1~8/13단계 제목·본문(9~13/13는 AiGuide 카드별 스포트라이트).
   static final String[] TITLES = {
     "상단 바: 찾기와 설정",
     "통화 목록 새로고침",
@@ -80,5 +81,6 @@ final class TutorialDemo {
     "여기서 재생을 조절하고 대화를 편하게 이어 볼 수 있어요."
   };
 
-  static final int STEP_COUNT = 9; // 1~8 안내 + 9/9 AI 방식 선택 & API 설정
+  static final int DEMO_STEPS = 8; // 1~8/13: 가짜 목록·가짜 대화방
+  static final int STEP_COUNT = 13; // 1~8 데모 + 9~13 실제 AI 대화 정리 설정 카드 5개
 }

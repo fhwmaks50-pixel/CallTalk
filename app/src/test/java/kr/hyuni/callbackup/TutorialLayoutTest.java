@@ -50,4 +50,35 @@ public class TutorialLayoutTest {
     assertEquals(50, TutorialLayout.clamp(99, 30, 50));
     assertEquals(40, TutorialLayout.clamp(40, 30, 50));
   }
+
+  @Test
+  public void localInsetAvoidsDoublePadding() {
+    // edge-to-edge: 뷰가 창 맨 위(0)에 있으면 상태바 높이만큼 패딩이 필요하다.
+    assertEquals(80, TutorialLayout.localInset(80, 0));
+    // 부모가 이미 상태바 아래(80)에 뷰를 둔 경우(예: fitsSystemWindows) 중복 패딩은 0.
+    assertEquals(0, TutorialLayout.localInset(80, 80));
+    assertEquals(0, TutorialLayout.localInset(80, 200));
+    // 인셋이 0 으로 들어온 경우.
+    assertEquals(0, TutorialLayout.localInset(0, 0));
+  }
+
+  @Test
+  public void localEndInsetAvoidsDoublePaddingAtBottom() {
+    // edge-to-edge: 뷰가 창 맨 아래(2000)까지 닿으면 내비게이션 바 높이만큼 패딩.
+    assertEquals(60, TutorialLayout.localEndInset(60, 2000, 2000));
+    // 이미 내비게이션 바 위(1940)에서 끝나면 패딩 0.
+    assertEquals(0, TutorialLayout.localEndInset(60, 2000, 1940));
+    // 크기를 아직 모를 때(windowSize 0)는 인셋을 그대로 쓴다.
+    assertEquals(60, TutorialLayout.localEndInset(60, 0, 0));
+  }
+
+  @Test
+  public void stepLabelUsesSingleThirteenStepNumbering() {
+    // Inbox 1~8/13
+    assertEquals("1 / 13", TutorialLayout.stepLabel(0, 0, 13));
+    assertEquals("8 / 13", TutorialLayout.stepLabel(7, 0, 13));
+    // MainActivity 9~13/13 (displayOffset 8)
+    assertEquals("9 / 13", TutorialLayout.stepLabel(0, 8, 13));
+    assertEquals("13 / 13", TutorialLayout.stepLabel(4, 8, 13));
+  }
 }

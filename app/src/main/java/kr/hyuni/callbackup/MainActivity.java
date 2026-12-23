@@ -39,8 +39,11 @@ public final class MainActivity extends Activity {
   volatile boolean scanning;
   int tab;
   String sub = "";
-  // v1.0.1: 인터랙티브 튜토리얼 9/9(AI 방식 선택 & API 설정)로 열린 화면인지.
-  boolean aiGuide;
+  // v1.0.2: 튜토리얼 8/13 다음으로 열린 실제 설정 > 환경 설정 > AI 대화 정리 설정 화면인지.
+  // 그 화면 위에서 9~13/13 카드별 스포트라이트를 이어서 보여 준다.
+  boolean fromTutorial, tutorialOnboarding;
+  Map<String, View> aiCardViews;
+  Tutorial aiTutorial;
   final ExecutorService io = Executors.newFixedThreadPool(2);
   Future<?> searchJob;
   final Handler handler = new Handler(Looper.getMainLooper());
@@ -170,7 +173,9 @@ public final class MainActivity extends Activity {
     v = new Vault(this);
     p = v.p;
     t = AppTheme.load(p);
-    aiGuide = getIntent() != null && getIntent().getBooleanExtra("aiGuide", false);
+    fromTutorial = getIntent() != null && getIntent().getBooleanExtra("aiTutorial", false);
+    tutorialOnboarding =
+        getIntent() != null && getIntent().getBooleanExtra("aiTutorialOnboarding", false);
     if (!p.contains("archiveStart"))
       p.edit().putLong("archiveStart", System.currentTimeMillis()).commit();
     mainRoot = stack(null, 0);
@@ -186,11 +191,7 @@ public final class MainActivity extends Activity {
     headerBar = stack(mainRoot, 18);
     headerTitle =
         text(headerBar, "‹   설정   /   녹음업톡 " + BuildConfig.VERSION_NAME, 21, t.ink, true);
-    headerTitle.setOnClickListener(
-        x -> {
-          if (aiGuide) finishAiGuide();
-          else finish();
-        });
+    headerTitle.setOnClickListener(x -> finish());
     nav = stack(headerBar, 0);
     nav.setOrientation(LinearLayout.HORIZONTAL);
     page = new ScrollView(this);
@@ -201,11 +202,17 @@ public final class MainActivity extends Activity {
     setContentView(mainRoot);
     applyShellTheme();
     tab = state == null ? 0 : state.getInt("tab", 0);
-    if (aiGuide) {
+    if (fromTutorial) {
       tab = 2;
       sub = "ai";
     }
+    // 실제 AI 설정 화면을 자동 스크롤하는 동안에도 스포트라이트 구멍이 카드를 따라오게 한다.
+    page.setOnScrollChangeListener(
+        (view, sx, sy, osx, osy) -> {
+          if (aiTutorial != null) aiTutorial.refresh();
+        });
     renderPage(tab, 0);
+    if (fromTutorial) page.postDelayed(this::startAiTutorial, 450);
     if (Build.VERSION.SDK_INT >= 33
         && !p.getBoolean("noticeAsked", false)
         && checkSelfPermission("android.permission.POST_NOTIFICATIONS")
@@ -242,8 +249,12 @@ public final class MainActivity extends Activity {
   }
 
   public void onBackPressed() {
-    if (aiGuide) {
-      finishAiGuide();
+    if (aiTutorial != null) {
+      aiTutorial.finish(); // 뒤로 가기 = 튜토리얼 건너뛰기(실제 설정 화면은 그대로 남는다)
+      return;
+    }
+    if (fromTutorial && "ai".equals(sub)) {
+      finish(); // 튜토리얼에서 들어온 설정 화면 → 이미 불러와 둔 실제 목록으로 바로 복귀
       return;
     }
     if (!sub.isEmpty()) {
@@ -269,17 +280,13 @@ public final class MainActivity extends Activity {
     if (searchJob != null) searchJob.cancel(true);
     t = AppTheme.load(p);
     applyShellTheme();
-    if (aiGuide) {
-      target = 2;
-      sub = "ai";
-    }
     tab = target;
     body.removeAllViews();
     nav.removeAllViews();
     page.scrollTo(0, 0);
     String[] titles = {"백업 현황", "", "환경 설정"};
     for (int i = 0; i < 3; i++) {
-      if (i == 1 || aiGuide) continue;
+      if (i == 1) continue;
       int n = i;
       Button b = btn(nav, titles[i], false, () -> show(n));
       b.setLayoutParams(new LinearLayout.LayoutParams(0, dp(48), 1));
@@ -288,13 +295,8 @@ public final class MainActivity extends Activity {
         b.setBackground(bg(t.navActiveBg, 15));
       }
     }
-    if (aiGuide) {
-      headerTitle.setTextSize(18);
-      headerTitle.setText("‹   9 / 9   AI 방식 선택 & API 설정");
-    } else {
-      headerTitle.setTextSize(21);
-      headerTitle.setText("‹   설정   /   녹음업톡 " + BuildConfig.VERSION_NAME);
-    }
+    headerTitle.setTextSize(21);
+    headerTitle.setText("‹   설정   /   녹음업톡 " + BuildConfig.VERSION_NAME);
     if (!sub.isEmpty()) aiPage();
     else if (tab == 0) home();
     else if (tab == 1) search();
@@ -1183,122 +1185,83 @@ public final class MainActivity extends Activity {
   }
 
   void aiPage() {
-    if (aiGuide) {
-      aiGuidePage();
-      return;
-    }
     LinearLayout head = card(t.surface);
     head.setPadding(dp(18), dp(12), dp(18), dp(12));
-    TextView back = text(head, "‹  환경 설정", 15, t.sub, true);
+    TextView back = text(head, "\u2039  환경 설정", 15, t.sub, true);
     back.setOnClickListener(
         x -> {
           sub = "";
           renderPage(2, 0);
         });
     LinearLayout l = card(t.surface);
-    AiSettingsPanel.build(this, l);
+    aiCardViews = AiSettingsPanel.build(this, l);
   }
 
-  // v1.0.1 튜토리얼 9/9: AI 방식 선택 & API 설정. 위에 방식별 장단점 요약 카드를 보여 주고
-  // 아래에 실제 AiSettingsPanel(키 입력·순위·맥락 교정·온디바이스 모델)을 그대로 이어 붙인다.
-  void aiGuidePage() {
-    LinearLayout intro = card(t.surface);
-    LinearLayout head = new LinearLayout(this);
-    head.setOrientation(LinearLayout.HORIZONTAL);
-    head.setGravity(Gravity.CENTER_VERTICAL);
-    TextView step = new TextView(this);
-    step.setText("9 / 9");
-    step.setTextSize(13);
-    step.setTextColor(t.sub);
-    step.setTypeface(Typeface.DEFAULT_BOLD);
-    head.addView(step);
-    View gap = new View(this);
-    head.addView(gap, new LinearLayout.LayoutParams(0, 1, 1));
-    TextView skip = new TextView(this);
-    skip.setText("건너뛰기");
-    skip.setTextSize(14);
-    skip.setTextColor(t.sub);
-    skip.setPadding(dp(10), dp(6), dp(2), dp(6));
-    skip.setOnClickListener(x -> finishAiGuide());
-    head.addView(skip);
-    intro.addView(head);
-
-    text(intro, AiGuide.TITLE, 20, t.ink, true);
-    text(intro, AiGuide.INTRO, 14, t.sub, false);
+  // v1.0.2 튜토리얼 9~13/13: 별도 화면 대신 이 실제 설정 화면(AiSettingsPanel) 위에서
+  // 표시 순서대로 카드 하나씩만 밝히는 스포트라이트를 띄운다.
+  void startAiTutorial() {
+    if (aiTutorial != null || isFinishing() || isDestroyed()) return;
+    if (aiCardViews == null || aiCardViews.isEmpty()) return;
+    Map<String, AiGuide.Card> byId = new HashMap<>();
     for (AiGuide.Card c : AiGuide.cards(LocalModel.engineReady(), LocalModel.exists(this)))
-      intro.addView(aiGuideCard(c));
-    text(intro, AiGuide.PANEL_HINT, 12, t.sub, false);
-
-    LinearLayout l = card(t.surface);
-    AiSettingsPanel.build(this, l);
-
-    LinearLayout foot = card(t.surface);
-    btn(foot, "완료 · 최신 목록 보기", true, this::finishAiGuide);
-    text(foot, "나중에 환경 설정 → AI 대화 정리 설정에서 언제든 바꿀 수 있어요.", 12, t.sub, false);
-  }
-
-  View aiGuideCard(AiGuide.Card c) {
-    LinearLayout box = new LinearLayout(this);
-    box.setOrientation(LinearLayout.VERTICAL);
-    box.setBackground(bg(t.surfaceAlt, 16));
-    box.setPadding(dp(14), dp(12), dp(14), dp(12));
-    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
-    lp.topMargin = dp(10);
-    box.setLayoutParams(lp);
-
-    LinearLayout head = new LinearLayout(this);
-    head.setOrientation(LinearLayout.HORIZONTAL);
-    head.setGravity(Gravity.CENTER_VERTICAL);
-    TextView name = new TextView(this);
-    name.setText(c.name);
-    name.setTextSize(15);
-    name.setTextColor(t.ink);
-    name.setTypeface(Typeface.DEFAULT_BOLD);
-    head.addView(name);
-    int tone =
-        "유료".equals(c.badge)
-            ? Sheet.PILL_RED
-            : ("무료 체험".equals(c.badge) ? Sheet.YELLOW : Sheet.MINT);
-    TextView badge = Sheet.pill(this, c.badge, tone, t.ink);
-    LinearLayout.LayoutParams bl = new LinearLayout.LayoutParams(-2, -2);
-    bl.leftMargin = dp(6);
-    head.addView(badge, bl);
-    box.addView(head);
-
-    TextView good = new TextView(this);
-    good.setText("장점 · " + c.pros);
-    good.setTextSize(13);
-    good.setTextColor(t.ink);
-    good.setLineSpacing(dp(2), 1f);
-    LinearLayout.LayoutParams gl = new LinearLayout.LayoutParams(-1, -2);
-    gl.topMargin = dp(7);
-    box.addView(good, gl);
-
-    TextView bad = new TextView(this);
-    bad.setText("단점 · " + c.cons);
-    bad.setTextSize(13);
-    bad.setTextColor(t.sub);
-    bad.setLineSpacing(dp(2), 1f);
-    LinearLayout.LayoutParams bd = new LinearLayout.LayoutParams(-1, -2);
-    bd.topMargin = dp(4);
-    box.addView(bad, bd);
-
-    if (c.note != null && !c.note.isEmpty()) {
-      TextView note = new TextView(this);
-      note.setText(c.note);
-      note.setTextSize(12);
-      note.setTextColor(t.sub);
-      note.setLineSpacing(dp(2), 1f);
-      LinearLayout.LayoutParams nl = new LinearLayout.LayoutParams(-1, -2);
-      nl.topMargin = dp(5);
-      box.addView(note, nl);
+      byId.put(c.id, c);
+    List<Tutorial.Step> steps = new ArrayList<>();
+    for (Map.Entry<String, View> e : aiCardViews.entrySet()) {
+      final View cardView = e.getValue();
+      final AiGuide.Card c = byId.get(e.getKey());
+      if (cardView == null || c == null) continue;
+      steps.add(
+          Tutorial.Step.scrolling(
+              cardView, c.name, AiGuide.stepBody(c), () -> scrollToCard(cardView)));
     }
-    return box;
+    if (steps.isEmpty()) {
+      onAiTutorialClosed();
+      return;
+    }
+    Tutorial.Options opt = new Tutorial.Options();
+    opt.displayOffset = TutorialDemo.DEMO_STEPS; // 1~8/13 뒤를 이어 9~13/13
+    opt.displayTotal = TutorialDemo.STEP_COUNT;
+    opt.onPrevBeforeStart =
+        () -> {
+          // 9/13 의 이전 → InboxActivity 의 8/13 가짜 대화방으로 돌아간다.
+          setResult(RESULT_OK, new Intent().putExtra("tutorialBack", true));
+          finish();
+        };
+    aiTutorial = Tutorial.show(this, steps, this::onAiTutorialClosed, opt);
+    if (aiTutorial == null) onAiTutorialClosed();
   }
 
-  void finishAiGuide() {
-    if (aiGuide) setResult(RESULT_OK);
-    finish();
+  // 대상 카드를 설정 화면 세로 가운데쯤에 두어, 위·아래 어느 쪽에 설명 카드를 놓아도 여유가 있게 한다.
+  void scrollToCard(View cardView) {
+    if (page == null || cardView == null) return;
+    page.post(
+        () -> {
+          int[] ploc = new int[2], cloc = new int[2];
+          page.getLocationInWindow(ploc);
+          cardView.getLocationInWindow(cloc);
+          int pageH = page.getHeight(), cardH = cardView.getHeight();
+          if (pageH <= 0 || cardH <= 0) return;
+          int desired = Math.max(0, (pageH - cardH) / 2);
+          int max = 0;
+          View child = page.getChildAt(0);
+          if (child != null) max = Math.max(0, child.getHeight() - pageH);
+          int target = page.getScrollY() + (cloc[1] - ploc[1]) - desired;
+          target = Math.max(0, Math.min(target, max));
+          page.smoothScrollTo(0, target);
+        });
+  }
+
+  // 스포트라이트만 걷어 내고 실제 AI 대화 정리 설정 화면은 그대로 남긴다.
+  void onAiTutorialClosed() {
+    aiTutorial = null;
+    if (tutorialOnboarding && p != null) {
+      p.edit().putBoolean("onboardingDone", true).apply();
+      Backup.schedule(v);
+      Backlog.schedule(v);
+      SummaryBackfill.schedule(v);
+      ContextCorrector.schedule(this);
+    }
+    setResult(RESULT_OK, new Intent().putExtra("aiTutorialDone", true));
   }
 
   String policy() {

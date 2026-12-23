@@ -13,7 +13,10 @@ import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
 
-// v1.0.1: 인터랙티브 튜토리얼(1~8단계)이 실제 통화 목록·대화 대신 보여 주는 가짜 화면.
+// v1.0.1: 인터랙티브 튜토리얼(1~8/13단계)이 실제 통화 목록·대화 대신 보여 주는 가짜 화면.
+// v1.0.2: android.R.id.content 에 동적으로 붙는 root 의 상단 인셋이 0 으로 들어와 상단 바가
+// 상태바 뒤로 잘리던 문제를 수정. 실제 WindowInsets + status_bar_height 리소스 fallback 을
+// 쓰되, root 의 창 내 위치를 빼서 부모가 이미 패딩을 준 경우 중복 패딩이 생기지 않게 한다.
 // 실제 화면과 같은 테마(AppTheme)·AI 마크(AiBadge)·말풍선 스타일(RoomStyle)을 그대로 쓰되,
 // 내용은 전부 TutorialDemo 의 가상 데이터만 사용한다. 실제 데이터·Drive·워커는 건드리지 않는다.
 final class TutorialDemoView {
@@ -21,14 +24,14 @@ final class TutorialDemoView {
   final FrameLayout root;
   final LinearLayout listScreen, roomScreen;
 
-  View tools; // 1/9 상단 검색·설정
-  TextView status; // 2/9 전체 건수 상태 줄
-  LinearLayout aiNameArea; // 3/9 '열쇠 수리점' 이름 + AI 마크 영역
-  LinearLayout focusRow; // 4/9 들어갈 가짜 대화방 1줄
-  TextView bubbleTap; // 5/9 탭해서 재생할 말풍선
-  TextView bubbleEdit; // 6/9 길게 눌러 수정할 말풍선
-  LinearLayout roomTools; // 7/9 상단 검색(🔍)·메뉴(≡)
-  LinearLayout bottomArea; // 8/9 하단 미니 플레이어 · AI 별칭
+  View tools; // 1/13 상단 검색·설정
+  TextView status; // 2/13 전체 건수 상태 줄
+  LinearLayout aiNameArea; // 3/13 '열쇠 수리점' 이름 + AI 마크 영역
+  LinearLayout focusRow; // 4/13 들어갈 가짜 대화방 1줄
+  TextView bubbleTap; // 5/13 탭해서 재생할 말풍선
+  TextView bubbleEdit; // 6/13 길게 눌러 수정할 말풍선
+  LinearLayout roomTools; // 7/13 상단 검색(🔍)·메뉴(≡)
+  LinearLayout bottomArea; // 8/13 하단 미니 플레이어 · AI 별칭
 
   TutorialDemoView(InboxActivity h) {
     host = h;
@@ -36,11 +39,7 @@ final class TutorialDemoView {
     root.setBackgroundColor(host.theme.bg);
     root.setOnApplyWindowInsetsListener(
         (v, in) -> {
-          v.setPadding(
-              in.getSystemWindowInsetLeft(),
-              in.getSystemWindowInsetTop(),
-              in.getSystemWindowInsetRight(),
-              in.getSystemWindowInsetBottom());
+          applyInsets(in);
           return in;
         });
     listScreen = buildList();
@@ -48,19 +47,47 @@ final class TutorialDemoView {
     root.addView(listScreen, new FrameLayout.LayoutParams(-1, -1));
     root.addView(roomScreen, new FrameLayout.LayoutParams(-1, -1));
     showList();
-    root.post(
-        () -> {
-          try {
-            WindowInsets wi = root.getRootWindowInsets();
-            if (wi != null)
-              root.setPadding(
-                  wi.getSystemWindowInsetLeft(),
-                  wi.getSystemWindowInsetTop(),
-                  wi.getSystemWindowInsetRight(),
-                  wi.getSystemWindowInsetBottom());
-          } catch (Exception ignored) {
+    // 나중에 content 에 붙는 뷰는 인셋이 자동 재전달되지 않을 수 있으므로 직접 요청하고,
+    // 레이아웃·인셋이 자리 잡은 뒤 한 번 더 보정한다.
+    final android.view.ViewTreeObserver.OnGlobalLayoutListener layoutListener =
+        () -> applyInsets(null);
+    root.addOnAttachStateChangeListener(
+        new View.OnAttachStateChangeListener() {
+          public void onViewAttachedToWindow(View v) {
+            v.getViewTreeObserver().addOnGlobalLayoutListener(layoutListener);
+            v.post(
+                () -> {
+                  v.requestApplyInsets();
+                  applyInsets(null);
+                });
+            v.postDelayed(() -> applyInsets(null), 280);
+          }
+
+          public void onViewDetachedFromWindow(View v) {
+            if (v.getViewTreeObserver().isAlive())
+              v.getViewTreeObserver().removeOnGlobalLayoutListener(layoutListener);
           }
         });
+  }
+
+  // 윈도우 인셋(실제 인셋 → 없거나 0 이면 status_bar_height 리소스 fallback)을 root 의 창 내
+  // 위치에 맞춰 패딩으로 적용한다. root 가 이미 상태바 아래에 놓여 있으면 top 패딩은 0 이다.
+  void applyInsets(WindowInsets in) {
+    if (host == null || root.getWidth() == 0 || root.getHeight() == 0) return;
+    WindowInsets wi = in != null ? in : root.getRootWindowInsets();
+    int[] inset = WindowSafe.insetsFrom(wi, host);
+    int[] loc = new int[2];
+    root.getLocationInWindow(loc);
+    View rv = root.getRootView();
+    int padL = TutorialLayout.localInset(inset[0], loc[0]);
+    int padT = TutorialLayout.localInset(inset[1], loc[1]);
+    int padR = TutorialLayout.localEndInset(inset[2], rv.getWidth(), loc[0] + root.getWidth());
+    int padB = TutorialLayout.localEndInset(inset[3], rv.getHeight(), loc[1] + root.getHeight());
+    if (root.getPaddingLeft() == padL
+        && root.getPaddingTop() == padT
+        && root.getPaddingRight() == padR
+        && root.getPaddingBottom() == padB) return;
+    root.setPadding(padL, padT, padR, padB);
   }
 
   void showList() {

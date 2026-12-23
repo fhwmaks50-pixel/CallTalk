@@ -4,7 +4,6 @@ import android.app.Activity;
 import android.content.Context;
 import android.graphics.*;
 import android.graphics.drawable.GradientDrawable;
-import android.os.Build;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.style.StyleSpan;
@@ -20,8 +19,15 @@ import java.util.*;
 //    (TutorialLayout 순수 계산 + WindowInsets).
 //  - 화면 전체를 차지하는 대상(list 등)은 구멍 위치 대신 하단 기본 자리에 카드를 둔다.
 //  - Step 에 onShow(화면 전환)와 hole 탭 옵션(onHoleTap 커스텀 액션 / 다음 단계 넘어가기) 추가.
-//  - 스포트라이트 구멍을 직접 탭해 다음 단계로 넘어가거나(예: 4/9 가짜 대화방 진입) 커스텀
-//    액션을 실행할 수 있다.
+//
+// v1.0.2:
+//  - Option 으로 startIndex · displayOffset · displayTotal 을 지원해 Inbox(1~8/13)와
+//    MainActivity(9~13/13)가 하나의 13단계 번호를 이어서 표시한다.
+//  - 첫 단계에서 '이전'(onPrevBeforeStart, 예: 9/13 → 8/13)과 마지막 단계에서 '다음'
+//    (onEndNext, 예: 8/13 → 9/13 실제 설정 화면)을 바깥 화면 전환에 연결한다.
+//  - WindowInsets 를 윈도우 절대 좌표에서 읽고 overlay 의 창 내 위치를 빼서 safeTop/safeBottom
+//    을 계산한다(뷰가 이미 상태바 아래에 있으면 0, status_bar_height fallback 포함).
+//  - scrolls 단계는 onShow 의 자동 스크롤이 끝난 뒤 refresh() 로 구멍·카드 위치를 다시 맞춘다.
 final class Tutorial {
   static final class Step {
     final View target;
@@ -29,6 +35,7 @@ final class Tutorial {
     final Runnable onShow; // 단계가 보일 때(이전/다음/구멍 탭으로 들어올 때) 실행
     final boolean holeTapAdvances; // 구멍을 탭하면 다음 단계로
     final Runnable onHoleTap; // 구멍을 탭했을 때의 커스텀 액션(있으면 다음 단계 대신)
+    boolean scrolls; // onShow 가 ScrollView 를 부드럽게 스크롤하는 단계
 
     Step(View target, String title, String body) {
       this(target, title, body, null, false, null);
@@ -52,6 +59,23 @@ final class Tutorial {
       this.holeTapAdvances = holeTapAdvances;
       this.onHoleTap = onHoleTap;
     }
+
+    // onShow 가 대상 카드로 자동 스크롤하는 단계(실제 설정 화면 스포트라이트).
+    static Step scrolling(View target, String title, String body, Runnable onShow) {
+      Step s = new Step(target, title, body, onShow);
+      s.scrolls = true;
+      return s;
+    }
+  }
+
+  // 여러 화면(Activity)에 걸친 튜토리얼의 연결 설정.
+  static final class Options {
+    int startIndex = 0; // steps 안에서 시작할 위치
+    int displayOffset = 0; // 이 튜토리얼 전에 이미 보여 준 단계 수(예: 1~8/13 뒤 MainActivity 는 8)
+    int displayTotal = 0; // 전체 단계 수(0 이면 displayOffset + steps.size())
+    String endLabel = "완료"; // 마지막 단계에서 다음 버튼 글자
+    Runnable onPrevBeforeStart; // 첫 단계에서 이전을 누르면 실행(예: 9/13 이전 → Inbox 8/13)
+    Runnable onEndNext; // 마지막 단계에서 다음을 누르면 실행(없으면 finish)
   }
 
   interface Done {
@@ -59,6 +83,10 @@ final class Tutorial {
   }
 
   static Tutorial show(Activity a, List<Step> steps, Done done) {
+    return show(a, steps, done, new Options());
+  }
+
+  static Tutorial show(Activity a, List<Step> steps, Done done, Options opt) {
     if (a == null || a.isFinishing() || steps == null || steps.isEmpty()) {
       if (done != null) done.run();
       return null;
@@ -68,7 +96,7 @@ final class Tutorial {
       if (done != null) done.run();
       return null;
     }
-    Tutorial t = new Tutorial(a, content, steps, done);
+    Tutorial t = new Tutorial(a, content, steps, done, opt == null ? new Options() : opt);
     t.build();
     return t;
   }
@@ -77,6 +105,7 @@ final class Tutorial {
   final ViewGroup content;
   final List<Step> steps;
   final Done done;
+  final Options opt;
   int index = 0;
   boolean finished;
   FrameLayout overlay;
@@ -85,19 +114,24 @@ final class Tutorial {
   TextView titleView, bodyView, prevView, nextView, stepCount;
   AppTheme.Palette pal;
   Rect holeRect;
-  int safeTop, safeBottom;
-  boolean insetsKnown;
+  int safeLeft, safeTop, safeRight, safeBottom;
   int retries;
 
-  private Tutorial(Activity a, ViewGroup content, List<Step> steps, Done done) {
+  private Tutorial(Activity a, ViewGroup content, List<Step> steps, Done done, Options opt) {
     this.a = a;
     this.content = content;
     this.steps = steps;
     this.done = done;
+    this.opt = opt;
+    this.index = Math.max(0, Math.min(opt.startIndex, steps.size() - 1));
   }
 
   int dp(int n) {
     return Math.round(n * a.getResources().getDisplayMetrics().density);
+  }
+
+  int displayTotal() {
+    return opt.displayTotal > 0 ? opt.displayTotal : opt.displayOffset + steps.size();
   }
 
   void build() {
@@ -106,7 +140,8 @@ final class Tutorial {
     overlay.setClickable(true);
     overlay.setOnApplyWindowInsetsListener(
         (v, insets) -> {
-          captureInsets(insets);
+          readSafeInsets();
+          if (overlay != null && overlay.getParent() != null && overlay.getHeight() > 0) refresh();
           return insets;
         });
     spot = new Spotlight(a, pal.accent, this::onSpotTap);
@@ -163,14 +198,7 @@ final class Tutorial {
     LinearLayout.LayoutParams fl = new LinearLayout.LayoutParams(-1, -2);
     fl.topMargin = dp(12);
     prevView = button("이전", false);
-    prevView.setOnClickListener(
-        v -> {
-          if (index > 0) {
-            retries = 0;
-            index--;
-            update();
-          }
-        });
+    prevView.setOnClickListener(v -> prev());
     nextView = button("다음", true);
     nextView.setOnClickListener(v -> next());
     foot.addView(prevView, new LinearLayout.LayoutParams(0, -2, 1));
@@ -185,7 +213,12 @@ final class Tutorial {
     clp.bottomMargin = dp(24);
     overlay.addView(card, clp);
     content.addView(overlay, new FrameLayout.LayoutParams(-1, -1));
-    overlay.post(this::update);
+    overlay.requestApplyInsets();
+    overlay.post(
+        () -> {
+          readSafeInsets();
+          update();
+        });
   }
 
   TextView button(String text, boolean primary) {
@@ -203,17 +236,30 @@ final class Tutorial {
     return b;
   }
 
+  void prev() {
+    if (overlay == null) return;
+    if (index > 0) {
+      retries = 0;
+      index--;
+      update();
+    } else if (opt.onPrevBeforeStart != null) {
+      opt.onPrevBeforeStart.run();
+    }
+  }
+
   void next() {
     if (overlay == null) return;
-    if (index >= steps.size() - 1) finish();
-    else {
+    if (index >= steps.size() - 1) {
+      if (opt.onEndNext != null) opt.onEndNext.run();
+      else finish();
+    } else {
       retries = 0;
       index++;
       update();
     }
   }
 
-  // 다른 곳(예: 4/9 스포트라이트 구멍)에서 특정 단계로 자연스럽게 이동할 때 쓴다.
+  // 다른 곳(예: 4/13 스포트라이트 구멍)에서 특정 단계로 자연스럽게 이동할 때 쓴다.
   void goTo(int i) {
     if (overlay == null || i < 0 || i >= steps.size()) return;
     retries = 0;
@@ -268,11 +314,12 @@ final class Tutorial {
     if (overlay == null || overlay.getParent() == null) return;
     final int at = index;
     final Step step = steps.get(index);
-    stepCount.setText((index + 1) + " / " + steps.size());
+    stepCount.setText(TutorialLayout.stepLabel(index, opt.displayOffset, displayTotal()));
     titleView.setText(step.title == null ? "" : step.title);
     bodyView.setText(styledBody(step.body));
-    prevView.setVisibility(index > 0 ? View.VISIBLE : View.INVISIBLE);
-    nextView.setText(index >= steps.size() - 1 ? "완료" : "다음");
+    boolean canPrev = index > 0 || opt.onPrevBeforeStart != null;
+    prevView.setVisibility(canPrev ? View.VISIBLE : View.INVISIBLE);
+    nextView.setText(index >= steps.size() - 1 ? opt.endLabel : "다음");
 
     if (step.onShow != null) step.onShow.run();
     if (overlay == null) return; // onShow 가 화면을 넘기며 오버레이를 닫았을 수 있다.
@@ -291,7 +338,21 @@ final class Tutorial {
       }
     }
     retries = 0;
+    refresh();
+    if (step.scrolls) {
+      // 자동 스크롤이 끝난 뒤 구멍·카드 위치를 다시 맞춘다(스크롤 중에는 onScrollChange 도 refresh).
+      overlay.postDelayed(
+          () -> {
+            if (overlay != null && index == at) refresh();
+          },
+          380);
+    }
+  }
 
+  // 현재 단계의 대상 사각형을 다시 재서 구멍과 카드 위치를 갱신한다(onShow 는 다시 부르지 않음).
+  void refresh() {
+    if (overlay == null || overlay.getParent() == null) return;
+    final Step step = steps.get(index);
     Rect trect = null;
     Rect hole = null;
     if (step.target != null && step.target.getWidth() > 0 && step.target.isShown()) {
@@ -313,72 +374,37 @@ final class Tutorial {
     overlay.post(() -> layoutCard(target));
   }
 
-  void captureInsets(WindowInsets wi) {
-    if (wi == null) return;
-    try {
-      int top, bottom;
-      if (Build.VERSION.SDK_INT >= 30) {
-        Insets t =
-            wi.getInsets(WindowInsets.Type.statusBars() | WindowInsets.Type.displayCutout());
-        Insets b =
-            wi.getInsets(WindowInsets.Type.navigationBars() | WindowInsets.Type.displayCutout());
-        top = t.top;
-        bottom = b.bottom;
-      } else {
-        top = wi.getSystemWindowInsetTop();
-        bottom = wi.getSystemWindowInsetBottom();
-        if (Build.VERSION.SDK_INT >= 28) {
-          DisplayCutout dc = wi.getDisplayCutout();
-          if (dc != null) {
-            top = Math.max(top, dc.getSafeInsetTop());
-            bottom = Math.max(bottom, dc.getSafeInsetBottom());
-          }
-        }
-      }
-      safeTop = Math.max(0, top);
-      safeBottom = Math.max(0, bottom);
-      insetsKnown = true;
-    } catch (Exception ignored) {
-    }
-  }
-
-  int dimen(String name) {
-    try {
-      int id = a.getResources().getIdentifier(name, "dimen", "android");
-      return id > 0 ? a.getResources().getDimensionPixelSize(id) : 0;
-    } catch (Exception e) {
-      return 0;
-    }
-  }
-
+  // 윈도우 기준 안전 인셋(실제 인셋 → 없으면 status_bar_height 리소스 fallback)을 overlay 의
+  // 창 내 위치에 맞춰 로컬 좌표로 바꾼다. overlay 가 이미 상태바 아래에 있으면 safeTop 은 0.
   void readSafeInsets() {
-    if (!insetsKnown) {
-      try {
-        WindowInsets wi = overlay == null ? null : overlay.getRootWindowInsets();
-        if (wi != null) captureInsets(wi);
-      } catch (Exception ignored) {
-      }
-    }
-    if (!insetsKnown) {
-      // API 호환 fallback: 시스템 리소스로 상태바·내비게이션 바 높이를 읽는다.
-      safeTop = dimen("status_bar_height");
-      safeBottom = dimen("navigation_bar_height");
-    }
+    if (overlay == null) return;
+    int oh = overlay.getHeight(), ow = overlay.getWidth();
+    if (oh <= 0 || ow <= 0) return;
+    int[] inset = WindowSafe.insetsFrom(overlay.getRootWindowInsets(), a);
+    int[] loc = new int[2];
+    overlay.getLocationInWindow(loc);
+    View rv = overlay.getRootView();
+    safeLeft = TutorialLayout.localInset(inset[0], loc[0]);
+    safeTop = TutorialLayout.localInset(inset[1], loc[1]);
+    safeRight = TutorialLayout.localEndInset(inset[2], rv.getWidth(), loc[0] + ow);
+    safeBottom = TutorialLayout.localEndInset(inset[3], rv.getHeight(), loc[1] + oh);
   }
 
   void layoutCard(Rect trect) {
     if (overlay == null || overlay.getParent() == null) return;
+    int oh = overlay.getHeight();
+    if (oh <= 0) return;
     readSafeInsets();
     int ch = card.getHeight();
     if (ch == 0) {
       overlay.post(() -> layoutCard(trect));
       return;
     }
-    int oh = overlay.getHeight();
-    if (oh <= 0) return;
     FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) card.getLayoutParams();
     lp.topMargin = 0;
     lp.bottomMargin = 0;
+    lp.leftMargin = dp(16) + safeLeft;
+    lp.rightMargin = dp(16) + safeRight;
     int gap = dp(14);
     boolean tooTall = ch > oh - safeTop - safeBottom - dp(8);
     boolean full =
@@ -389,12 +415,10 @@ final class Tutorial {
       lp.bottomMargin = TutorialLayout.baseBottom(safeBottom, dp(24));
     } else if (trect.centerY() < (safeTop + oh - safeBottom) / 2) {
       lp.gravity = Gravity.TOP;
-      lp.topMargin =
-          TutorialLayout.topMargin(oh, ch, trect.bottom, safeTop, safeBottom, gap);
+      lp.topMargin = TutorialLayout.topMargin(oh, ch, trect.bottom, safeTop, safeBottom, gap);
     } else {
       lp.gravity = Gravity.BOTTOM;
-      lp.bottomMargin =
-          TutorialLayout.bottomMargin(oh, ch, trect.top, safeTop, safeBottom, gap);
+      lp.bottomMargin = TutorialLayout.bottomMargin(oh, ch, trect.top, safeTop, safeBottom, gap);
     }
     card.setLayoutParams(lp);
   }
@@ -418,7 +442,7 @@ final class Tutorial {
     if (done != null) done.run();
   }
 
-  // 다른 화면으로 자연스럽게 넘어갈 때(9/9 AI 설정 등): 오버레이만 조용히 닫는다.
+  // 다른 화면으로 자연스럽게 넘어갈 때(8/13 → 9/13 설정 화면 등): 오버레이만 조용히 닫는다.
   void dismiss() {
     finished = true;
     removeOverlay();

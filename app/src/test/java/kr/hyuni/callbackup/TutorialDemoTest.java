@@ -35,7 +35,8 @@ public class TutorialDemoTest {
       else other = true;
     }
     assertTrue(mine && other);
-    assertEquals(9, TutorialDemo.STEP_COUNT);
+    assertEquals(13, TutorialDemo.STEP_COUNT);
+    assertEquals(8, TutorialDemo.DEMO_STEPS);
   }
 
   @Test

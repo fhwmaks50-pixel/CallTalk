@@ -42,4 +42,22 @@ final class TutorialLayout {
     if (max < min) max = min;
     return Math.max(min, Math.min(max, value));
   }
+
+  // v1.0.2: 윈도우 기준 인셋을 특정 뷰의 로컬 좌표 기준으로 바꾼다.
+  // 뷰가 이미 시스템 바 바깥에 배치돼 있으면(예: 부모가 fitsSystemWindows 패딩을 준 경우) 0 이 되어
+  // 중복 패딩이 생기지 않는다. 창 끝(오른쪽·아래쪽) 쪽 인셋도 같은 원리로 계산한다.
+  static int localInset(int windowInset, int viewStartInWindow) {
+    return Math.max(0, windowInset - Math.max(0, viewStartInWindow));
+  }
+
+  static int localEndInset(int windowInset, int windowSize, int viewEndInWindow) {
+    if (windowSize <= 0) return Math.max(0, windowInset);
+    return Math.max(0, windowInset - Math.max(0, windowSize - viewEndInWindow));
+  }
+
+  // 13단계 전체 중 지금 몇 번째인지 표시 문자열. index 0, displayOffset 8, total 13 → "9 / 13".
+  static String stepLabel(int index, int displayOffset, int displayTotal) {
+    int total = displayTotal > 0 ? displayTotal : displayOffset + index + 1;
+    return (displayOffset + index + 1) + " / " + total;
+  }
 }
