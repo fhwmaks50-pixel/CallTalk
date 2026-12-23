@@ -6,8 +6,8 @@ import org.junit.Test;
 
 public class AppVersionTest {
   @Test
-  public void releaseVersionIs102WithCode3() {
-    assertEquals(3, BuildConfig.VERSION_CODE);
-    assertEquals("1.0.2", BuildConfig.VERSION_NAME);
+  public void releaseVersionIs110WithCode4() {
+    assertEquals(4, BuildConfig.VERSION_CODE);
+    assertEquals("1.1.0", BuildConfig.VERSION_NAME);
   }
 }

@@ -11,8 +11,9 @@ final class Continuous {
     Transcript t = new Transcript(text);
     if (t.lines.isEmpty()) return false;
     for (Transcript.Line line : t.lines)
-      if (line.ms < 0 || !(line.me() || line.who.equals("상대")) || line.body.trim().isEmpty())
-        return false;
+      if (line.ms < 0
+          || !(line.me() || line.who.equals("상대") || Transcript.isGroupSpeaker(line.who))
+          || line.body.trim().isEmpty()) return false;
     return true;
   }
 

@@ -177,6 +177,11 @@ final class Vault {
           }
         };
     List<File> out = tree.scan(roots(), p.getStringSet("excluded", Collections.emptySet()));
+    // 현장 녹음·불러온 녹음(recordings.json 색인)은 통화녹음 백업·자동 전사에 섮이지 않게 제외한다.
+    try {
+      out = Recordings.withoutRecorded(out, Recordings.recordedPaths(c));
+    } catch (Exception ignored) {
+    }
     scanErrors = tree.errors;
     return out;
   }

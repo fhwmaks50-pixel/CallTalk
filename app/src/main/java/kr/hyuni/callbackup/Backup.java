@@ -197,6 +197,67 @@ public final class Backup extends Worker {
     return Vault.key(drive.owner, f, f.length(), f.lastModified());
   }
 
+  // 사용자가 통화를 삭제했을 때, 폰에 남은 같은 원본을 자동 백업이 다시 올리지 않도록 보관 표시를 남긴다.
+  // 파일 내용·수정시각이 바뀌면 key가 달라지므로 새 녹음·바뀜 파일은 평소처럼 백업된다.
+  static final String PREF_DELETED = "deletedCallKeys";
+  // deletedCallKeys 집합의 읽기-수정-쓰기(getStringSet → 복사 → putStringSet)를 한 번에 하나씩만 돌린다.
+  private static final Object DELETED_KEYS_LOCK = new Object();
+  static final int MAX_DELETED_KEYS = 5000;
+
+  // 삭제 키 집합에 새 키를 넣고, 상한을 넘으면 가장 오래된 키부터 정리한다(순수 함수 — 단위 테스트 대상).
+  static Set<String> addDeletedKey(Set<String> existing, String key, int max) {
+    LinkedHashSet<String> keys = new LinkedHashSet<>();
+    if (existing != null) keys.addAll(existing);
+    if (key != null && !key.isEmpty()) {
+      keys.remove(key);
+      keys.add(key);
+    }
+    int limit = Math.max(1, max);
+    while (keys.size() > limit) {
+      Iterator<String> it = keys.iterator();
+      it.next();
+      it.remove();
+    }
+    return keys;
+  }
+
+  static boolean suppressed(Vault v, String k) {
+    if (v == null || k == null || k.isEmpty()) return false;
+    try {
+      synchronized (DELETED_KEYS_LOCK) {
+        Set<String> keys = v.p.getStringSet(PREF_DELETED, Collections.emptySet());
+        return keys != null && keys.contains(k);
+      }
+    } catch (Exception e) {
+      return false;
+    }
+  }
+
+  static void suppressReupload(Context c, String owner, File f) {
+    if (c == null || owner == null || owner.isEmpty() || f == null || !f.isFile()) return;
+    try {
+      Vault v = new Vault(c);
+      String k = Vault.key(owner, f, f.length(), f.lastModified());
+      synchronized (DELETED_KEYS_LOCK) {
+        Set<String> current = v.p.getStringSet(PREF_DELETED, Collections.emptySet());
+        boolean had = current != null && current.contains(k);
+        if (!had) {
+          Set<String> keys = addDeletedKey(current, k, MAX_DELETED_KEYS);
+          v.p.edit().putStringSet(PREF_DELETED, keys).commit();
+        }
+      }
+      v.ledger(k)
+          .edit()
+          .remove("hold" + k)
+          .remove("gemPending" + k)
+          .remove("autoPending" + k)
+          .remove("txtId" + k)
+          .remove("skipAuto" + k)
+          .apply();
+    } catch (Exception ignored) {
+    }
+  }
+
   void recovered() {
     if (p.getBoolean("reconnecting", true))
       p.edit().remove("lastError").remove("reconnecting").apply();
@@ -293,6 +354,8 @@ public final class Backup extends Worker {
       for (File f : files) {
         if (!permitted()) return Result.success();
         String k = key(f);
+        // 사용자가 삭제한 통화(폰 원본이 남아 있어도)는 다시 올리지 않는다.
+        if (suppressed(v, k)) continue;
         // AI 엔진이 모두 꺼져 있거나 키가 없으면 남아 있던 원본 보류를 풀고 사유를 남긴다.
         if (v.ledger(k).getBoolean("hold" + k, false) && AiKeys.firstReady(v).isEmpty()) {
           releaseHold(k, "엔진 꺼짐");
@@ -488,6 +551,7 @@ public final class Backup extends Worker {
     long size = f.length(), time = f.lastModified(), now = System.currentTimeMillis();
     if (size <= 0 || time <= 0 || now - time < 120000 || !same(f, size, time) || !k.equals(key(f)))
       throw new IOException("changed");
+    if (suppressed(v, k)) return;
     if (!v.voice(f)) {
       v.ledger(k).edit().putLong("retry" + k, now + DAY).putLong("skip" + k, now + DAY).apply();
       if (manual) v.log("음악·영상 제외");
@@ -550,9 +614,11 @@ public final class Backup extends Worker {
     String auto = AiKeys.firstReady(v);
     boolean autoReady = auto != null && !auto.isEmpty() && !EngineSettings.WHISPER.equals(auto);
     long autoSince = autoReady ? AiKeys.enabledSince(v, auto) : 0;
+    // 3초 미만·환각 의심으로 건너뛴 파일은 24시간 뒤 재확인에서도 자동 전사(유료 호출)를 다시 하지 않는다.
+    boolean skipAuto = v.ledger(k).getBoolean("skipAuto" + k, false);
     boolean autoWanted =
-        autoReady
-            && (manual || (time > cutoff && Rules.eligible(autoSince, time, now, true)));
+        shouldAutoTranscribe(
+            autoReady, skipAuto, manual, time > cutoff && Rules.eligible(autoSince, time, now, true));
     if (id == null) {
       if (reserved.isEmpty()) {
         reserved = drive.reserve();
@@ -641,7 +707,7 @@ public final class Backup extends Worker {
       uploaded++;
       v.count("up");
     }
-    if (autoReady && (manual || (time > cutoff && autoWanted))) {
+    if (autoReady && !skipAuto && (manual || (time > cutoff && autoWanted))) {
       boolean pending =
           id.equals(v.ledger(k).getString("gemPending" + k, ""))
               || id.equals(v.ledger(k).getString("autoPending" + k, ""));
@@ -708,6 +774,14 @@ public final class Backup extends Worker {
     e.commit();
   }
 
+  // 3초 미만·환각 의심으로 건너뛴 파일을 표시해 releaseHold 뒤에도 자동 전사 대상에서 영구 제외한다.
+  // 파일 내용·수정시각이 바뀌면 key 가 달라져 새 파일은 평소처럼 자동 전사된다.
+  void skipAutoForever(String k, String note, String logMessage) {
+    v.ledger(k).edit().putBoolean("skipAuto" + k, true).commit();
+    releaseHold(k, note);
+    if (logMessage != null && !logMessage.isEmpty()) v.log(logMessage);
+  }
+
   void rememberGeminiDeletes(List<String> names) {
     if (names == null || names.isEmpty()) return;
     Set<String> queue = new HashSet<>(p.getStringSet("geminiDeleteQueue", new HashSet<>()));
@@ -724,10 +798,23 @@ public final class Backup extends Worker {
     p.edit().putStringSet("geminiDeleteQueue", queue).apply();
   }
 
+  // skipAuto 표시가 붙은 파일은 자동 전사 대상을 영구히 벗어난다(순수 판정 — 단위 테스트 대상).
+  static boolean shouldAutoTranscribe(
+      boolean autoReady, boolean skipAuto, boolean manual, boolean eligible) {
+    return autoReady && !skipAuto && (manual || eligible);
+  }
+
   // Routes a new call to the engine chosen by the user's priority list (1순위 → 2순위 → …).
   void autoTranscribe(
       File f, String parent, String id, JSONObject props, String hash, String k, String engine)
       throws Exception {
+    // 안전 가드: 실제 재생 길이가 3초 미만이면 AI 호출 없이 자동 전사만 건너뛴다(백업은 유지).
+    long durationMs = Recordings.durationOf(f);
+    if (FullRetranscribe.tooShortForAutoTranscribe(durationMs)) {
+      skipAutoForever(
+          k, "3초 미만 건너뜀", EngineSettings.name(engine) + " 대화 정리 건너뜀 · 3초 미만");
+      return;
+    }
     if (EngineSettings.GEMINI.equals(engine)) {
       gemini(f, parent, id, hash, k);
       return;
@@ -757,6 +844,7 @@ public final class Backup extends Worker {
     }
     if (!active()) return;
     String text = secrets.getString(cache, "");
+    long durationMs = Recordings.durationOf(f);
     if (text.isEmpty()) {
       File copy = new File(v.c.getCacheDir(), "autocall." + Vault.ext(f));
       File wav = new File(v.c.getCacheDir(), "autoeng.wav");
@@ -767,6 +855,13 @@ public final class Backup extends Worker {
         if (SpeechEngines.ext(f).matches("amr|3ga|awb|3gp")) {
           SpeechAudio.decode(copy, wav);
           audio = wav;
+        }
+        // 디코딩(또는 복사)한 실제 오디오에서 길이를 다시 재고, 3초 미만이면 AI 호출 전에 건너뛴다.
+        durationMs = Recordings.durationOf(audio);
+        if (FullRetranscribe.tooShortForAutoTranscribe(durationMs)) {
+          skipAutoForever(
+              k, "3초 미만 건너뜀", EngineSettings.name(engine) + " 대화 정리 건너뜀 · 3초 미만");
+          return;
         }
         if (!active() || !AiKeys.ready(v, engine)) return;
         notifyRun(EngineSettings.name(engine) + " 대화 정리 중");
@@ -795,11 +890,32 @@ public final class Backup extends Worker {
             ledger.edit().putInt("gemAttempts" + k, attempts).commit();
           throw e;
         }
+        // 타임스탬프 환각 필터: 실제 길이(+여유)보다 뒤 시각으로 찍힌 가짜 줄은 지운다.
+        // 대사가 모두 지워지면 Drive .txt를 저장하지 않고 보류만 깔끔히 풀어 둔다.
+        text = FullRetranscribe.filterTranscript(text, durationMs);
+        if (FullRetranscribe.emptyAfterFilter(text)) {
+          skipAutoForever(
+              k, "환각 의심 건너뜀", EngineSettings.name(engine) + " 대화 정리 건너뜀 · 환각 의심");
+          return;
+        }
         if (!Continuous.formatted(text)) throw new IOException("incomplete");
         if (!secrets.edit().putString(cache, text).commit()) throw new IOException();
       } finally {
         copy.delete();
         wav.delete();
+      }
+    } else if (durationMs > 0) {
+      // 이전 시도에서 캐시해 둔 전사문도 같은 필터를 거친다.
+      String filtered = FullRetranscribe.filterTranscript(text, durationMs);
+      if (FullRetranscribe.emptyAfterFilter(filtered)) {
+        skipAutoForever(
+            k, "환각 의심 건너뜀", EngineSettings.name(engine) + " 대화 정리 건너뜀 · 환각 의심");
+        secrets.edit().remove(cache).apply();
+        return;
+      }
+      if (!filtered.equals(text)) {
+        text = filtered;
+        secrets.edit().putString(cache, text).apply();
       }
     }
     if (!active() || !AiKeys.ready(v, engine)) return;
@@ -859,6 +975,7 @@ public final class Backup extends Worker {
     retryGeminiDeletes(secret);
     if (!active()) return;
     String text = secrets.getString(cache, "");
+    long durationMs = Recordings.durationOf(f);
     if (text.isEmpty()) {
       File copy = new File(v.c.getCacheDir(), "newcall." + Vault.ext(f)),
           wav = new File(v.c.getCacheDir(), "gemini.wav");
@@ -869,6 +986,12 @@ public final class Backup extends Worker {
         if (!Vault.ext(f).matches("m4a|mp3|mpeg|aac|flac|ogg|webm|wav|aiff|opus")) {
           SpeechAudio.decode(copy, wav);
           audio = wav;
+        }
+        // 디코딩(또는 복사)한 실제 오디오에서 길이를 다시 재고, 3초 미만이면 AI 호출 전에 건너뛴다.
+        durationMs = Recordings.durationOf(audio);
+        if (FullRetranscribe.tooShortForAutoTranscribe(durationMs)) {
+          skipAutoForever(k, "3초 미만 건너뜀", "Gemini 대화 정리 건너뜀 · 3초 미만");
+          return;
         }
         if (!active() || !AiKeys.ready(v, EngineSettings.GEMINI)) return;
         notifyRun("Gemini 대화 정리 중");
@@ -894,10 +1017,29 @@ public final class Backup extends Worker {
             ledger.edit().putInt("gemAttempts" + k, attempts).commit();
           throw e;
         }
+        // 타임스탬프 환각 필터: 실제 길이(+여유)보다 뒤 시각으로 찍힌 가짜 줄은 지운다.
+        text = FullRetranscribe.filterTranscript(text, durationMs);
+        if (FullRetranscribe.emptyAfterFilter(text)) {
+          skipAutoForever(k, "환각 의심 건너뜀", "Gemini 대화 정리 건너뜀 · 환각 의심");
+          return;
+        }
+        if (!Continuous.formatted(text)) throw new IOException("incomplete");
         if (!secrets.edit().putString(cache, text).commit()) throw new IOException();
       } finally {
         copy.delete();
         wav.delete();
+      }
+    } else if (durationMs > 0) {
+      // 이전 시도에서 캐시해 둔 전사문도 같은 필터를 거친다.
+      String filtered = FullRetranscribe.filterTranscript(text, durationMs);
+      if (FullRetranscribe.emptyAfterFilter(filtered)) {
+        skipAutoForever(k, "환각 의심 건너뜀", "Gemini 대화 정리 건너뜀 · 환각 의심");
+        secrets.edit().remove(cache).apply();
+        return;
+      }
+      if (!filtered.equals(text)) {
+        text = filtered;
+        secrets.edit().putString(cache, text).apply();
       }
     }
     if (!active() || !AiKeys.ready(v, EngineSettings.GEMINI)) return;

@@ -85,6 +85,8 @@ public final class BacklogWorker extends Worker {
       for (JSONObject m : d.list(rootId, "mimeType='" + Drive.DIR + "'"))
         if (m.optString("name", "").matches("\\d{4}-\\d{2}")) months.add(m);
       months.sort(Comparator.comparing((JSONObject o) -> o.optString("name", "")).reversed());
+      // 현장 녹음 색인(recordings.json)의 파일명은 통화 정리 대상에서 제외한다(혼입·과금 방지).
+      Set<String> recordedNames = Recordings.recordedNames(c);
 
       int budget = BacklogPolicy.allowedThisRun(BacklogPolicy.remaining(count, cap), BacklogPolicy.MAX_PER_RUN);
       int done = 0;
@@ -110,6 +112,7 @@ public final class BacklogWorker extends Worker {
         for (JSONObject o : audios) {
           String id = o.optString("id", ""), name = o.optString("name", "");
           if (id.isEmpty() || name.isEmpty() || o.optLong("size", 0) <= 0) continue;
+          if (Recordings.isRecordedEntry(name, recordedNames)) continue;
           if (Backlog.skipped(v.p, id, now)) continue;
           if (BacklogPolicy.hasTranscript(name, id, txtStems, txtAudioIds)) continue;
           long when = recorded(o);
@@ -194,6 +197,13 @@ public final class BacklogWorker extends Worker {
       d.download(a.id, clip);
       if (!stillActive()) return "stop";
       if (clip.length() <= 0) throw new IOException("empty");
+      // 안전 가드: 실제 재생 길이가 3초 미만이면 AI 호출 없이 건너뛴다(같은 항목을 매일 다시 보지 않게 표시).
+      long durationMs = Recordings.durationOf(clip);
+      if (FullRetranscribe.tooShortForAutoTranscribe(durationMs)) {
+        Backlog.markSkip(v, a.id, Long.MAX_VALUE);
+        v.log("기존 미정리 정리 건너뜀 · " + a.name + " · 3초 미만");
+        return "skip";
+      }
 
       File audio = clip;
       boolean gemini = EngineSettings.GEMINI.equals(engine);
@@ -202,6 +212,13 @@ public final class BacklogWorker extends Worker {
         wav = new File(c.getCacheDir(), "backlog_" + a.id.hashCode() + ".wav");
         SpeechAudio.decode(clip, wav);
         audio = wav;
+      }
+      // 디코딩한 오디오에서 길이를 다시 재고, 3초 미만이면 AI 호출 전에 건너뛴다.
+      if (durationMs <= 0) durationMs = Recordings.durationOf(audio);
+      if (FullRetranscribe.tooShortForAutoTranscribe(durationMs)) {
+        Backlog.markSkip(v, a.id, Long.MAX_VALUE);
+        v.log("기존 미정리 정리 건너뜀 · " + a.name + " · 3초 미만");
+        return "skip";
       }
       // 전송 직전 다시 확인: 사용자가 끄거나 엔진을 껐으면 부르지 않는다(AiGuard).
       if (!stillActive()
@@ -245,7 +262,15 @@ public final class BacklogWorker extends Worker {
         throw e;
       }
       if (!stillActive()) return "stop";
-      if (text == null || !Continuous.formatted(text)) throw new IOException("incomplete");
+      if (text == null) throw new IOException("incomplete");
+      // 타임스탬프 환각 필터: 실제 길이(+여유)보다 뒤 시각의 가짜 줄만 남으면 저장하지 않고 건너뛴다.
+      text = FullRetranscribe.filterTranscript(text, durationMs);
+      if (FullRetranscribe.emptyAfterFilter(text)) {
+        Backlog.markSkip(v, a.id, Long.MAX_VALUE);
+        v.log("기존 미정리 정리 건너뜀 · " + a.name + " · 환각 의심");
+        return "skip";
+      }
+      if (!Continuous.formatted(text)) throw new IOException("incomplete");
 
       // 전사하는 동안 다른 경로로 정리본이 생겼다면 덮어쓰지 않고 건너뛴다.
       if (transcriptExists(d, a.parent, a.name, a.id)) return "skip";

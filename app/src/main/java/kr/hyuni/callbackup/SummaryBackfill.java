@@ -298,10 +298,11 @@ final class SummaryBackfill {
     try {
       byte[] bytes = next.getBytes(StandardCharsets.UTF_8);
       String version = Vault.hex(MessageDigest.getInstance("SHA-256").digest(bytes));
-      File preview = new File(c.getCacheDir(), "preview-" + version);
-      try (FileOutputStream out = new FileOutputStream(preview)) {
-        out.write(bytes);
-      }
+      File cacheFile = new File(c.getFilesDir(), "inbox_cache.json");
+      String oldVersion = CallDelete.versionOf(InboxCache.load(cacheFile, owner), fileId);
+      // 빠른 로딩 ON이면 영구 저장소(filesDir/transcripts), OFF면 기존 cacheDir에 저장하고,
+      // 알고 있던 이전 버전 미리보기는 새 버전 저장에 성공하면 바로 지운다.
+      FastLoad.replacePreview(c, new Vault(c), oldVersion, version, bytes);
       long modified = 0;
       if (meta != null) {
         try {
@@ -312,7 +313,7 @@ final class SummaryBackfill {
       }
       Transcript parsed = new Transcript(next);
       InboxCache.update(
-          new File(c.getFilesDir(), "inbox_cache.json"),
+          cacheFile,
           owner,
           fileId,
           version,

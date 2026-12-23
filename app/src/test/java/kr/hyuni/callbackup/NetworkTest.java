@@ -122,9 +122,10 @@ public class NetworkTest {
 
   @Test
   public void releaseParseFiltersNonNewerBuilds() throws Exception {
+    // 릴리스 태그(v1.1.0)와 앱의 정식 버전 이름(1.1.0)을 비교한다.
     JSONObject release =
         new JSONObject()
-            .put("tag_name", "v" + BuildConfig.VERSION_NAME)
+            .put("tag_name", "v1.1.0")
             .put("body", "")
             .put(
                 "assets",
@@ -134,7 +135,9 @@ public class NetworkTest {
                             .put("name", "CallTalk.apk")
                             .put("browser_download_url", "https://example.com/CallTalk.apk")));
     assertNotNull(Updater.parseRelease(release));
-    assertFalse(Updater.newer(BuildConfig.VERSION_NAME, BuildConfig.VERSION_NAME));
-    assertTrue(Updater.newer("9.9.9", BuildConfig.VERSION_NAME));
+    assertFalse(Updater.newer("1.1.0", "1.1.0"));
+    assertTrue(Updater.newer("9.9.9", "1.1.0"));
+    // 같은 버전(1.1.0)이면 자동 업데이트 안내를 띄우지 않는다.
+    assertFalse(Updater.newer("1.1.0", BuildConfig.VERSION_NAME));
   }
 }

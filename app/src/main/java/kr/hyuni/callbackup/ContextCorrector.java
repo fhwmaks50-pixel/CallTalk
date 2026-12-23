@@ -133,8 +133,8 @@ final class ContextCorrector {
       if (LocalStore.isLocal(item.id)) continue;
       String mark = "v_" + item.version;
       if (done.getBoolean(mark, false)) continue;
-      File preview = new File(c.getCacheDir(), "preview-" + item.version);
-      if (!preview.isFile() || preview.length() > 180000) continue;
+      File preview = TranscriptStore.find(c.getFilesDir(), c.getCacheDir(), item.version);
+      if (preview == null || preview.length() > 180000) continue;
       String raw;
       try {
         raw = new String(Files.readAllBytes(preview.toPath()), StandardCharsets.UTF_8);
@@ -185,10 +185,9 @@ final class ContextCorrector {
       if (!PendingQueue.mark(c, v.owner(), item.id, before, after)) return;
       byte[] bytes = after.getBytes(StandardCharsets.UTF_8);
       String version = Vault.hex(MessageDigest.getInstance("SHA-256").digest(bytes));
-      File preview = new File(c.getCacheDir(), "preview-" + version);
-      try (FileOutputStream out = new FileOutputStream(preview)) {
-        out.write(bytes);
-      }
+      // 빠른 로딩 ON이면 영구 저장소(filesDir/transcripts), OFF면 기존 cacheDir에 저장하고,
+      // 알고 있던 이전 버전(item.version) 미리보기는 새 버전 저장에 성공하면 바로 지운다.
+      FastLoad.replacePreview(c, v, item.version, version, bytes);
       Transcript parsed = new Transcript(after);
       InboxCache.update(
           new File(c.getFilesDir(), "inbox_cache.json"),

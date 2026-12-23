@@ -21,7 +21,10 @@ final class SpeechEngines {
 
     Segment(long ms, String who, String text) {
       this.ms = Math.max(0, ms);
-      this.who = "나".equals(who) ? "나" : "상대";
+      String w = who == null ? "" : who.trim();
+      if ("나".equals(w)) this.who = "나";
+      else if (Transcript.isGroupSpeaker(w)) this.who = w;
+      else this.who = "상대";
       this.text = text == null ? "" : text;
     }
   }
@@ -196,9 +199,40 @@ final class SpeechEngines {
     return index == 0 ? "나" : "상대";
   }
 
+  // 1:1(화자 2명 이하)은 기존처럼 나/상대. 3인 이상이면 나 다음부터 '화자 1', '화자 2' … 로 확장한다.
+  static Map<Integer, String> speakerLabels(Collection<Integer> ids) {
+    TreeSet<Integer> sorted = new TreeSet<>();
+    if (ids != null) for (Integer id : ids) if (id != null) sorted.add(id);
+    Map<Integer, String> out = new LinkedHashMap<>();
+    int total = sorted.size(), i = 0;
+    for (int id : sorted) {
+      String label = total <= 2 ? (id == 0 ? "나" : "상대") : (i == 0 ? "나" : "화자 " + i);
+      out.put(id, label);
+      i++;
+    }
+    return out;
+  }
+
+  private static String labelFor(Map<Integer, String> labels, int id) {
+    String l = labels == null ? null : labels.get(id);
+    return l == null ? speakerFor(id) : l;
+  }
+
+  private static final class Utter {
+    final long ms;
+    final int speaker;
+    final String text;
+
+    Utter(long ms, int speaker, String text) {
+      this.ms = ms;
+      this.speaker = speaker;
+      this.text = text == null ? "" : text;
+    }
+  }
+
   static String deepgramTranscript(String responseJson) {
     if (responseJson == null || responseJson.trim().isEmpty()) return "";
-    List<Segment> out = new ArrayList<>();
+    List<Utter> raw = new ArrayList<>();
     try {
       JSONObject root = new JSONObject(responseJson);
       JSONObject results = root.optJSONObject("results");
@@ -209,7 +243,7 @@ final class SpeechEngines {
           JSONObject u = utterances.optJSONObject(i);
           if (u == null) continue;
           long ms = Math.round(u.optDouble("start", 0) * 1000);
-          out.add(new Segment(ms, speakerFor(u.optInt("speaker", 0)), u.optString("transcript", "")));
+          raw.add(new Utter(ms, u.optInt("speaker", 0), u.optString("transcript", "")));
         }
       } else {
         JSONArray channels = results.optJSONArray("channels");
@@ -218,17 +252,41 @@ final class SpeechEngines {
           JSONArray alts = channel == null ? null : channel.optJSONArray("alternatives");
           JSONObject alt = alts == null || alts.length() == 0 ? null : alts.optJSONObject(0);
           JSONArray words = alt == null ? null : alt.optJSONArray("words");
-          if (words != null) groupWords(words, out);
+          if (words != null) {
+            List<Integer> ids = new ArrayList<>();
+            for (int i = 0; i < words.length(); i++) {
+              JSONObject w = words.optJSONObject(i);
+              if (w != null) ids.add(w.optInt("speaker", 0));
+            }
+            List<Segment> out = new ArrayList<>();
+            groupWords(words, out, speakerLabels(ids));
+            return build("", out);
+          }
         }
       }
     } catch (Exception e) {
       return "";
     }
+    if (raw.isEmpty()) return "";
+    List<Integer> ids = new ArrayList<>();
+    for (Utter u : raw) ids.add(u.speaker);
+    Map<Integer, String> labels = speakerLabels(ids);
+    List<Segment> out = new ArrayList<>();
+    for (Utter u : raw) out.add(new Segment(u.ms, labelFor(labels, u.speaker), u.text));
     return build("", out);
   }
 
   // Groups word-level diarization into utterances on speaker change, a pause or sentence end.
   static void groupWords(JSONArray words, List<Segment> out) {
+    List<Integer> ids = new ArrayList<>();
+    for (int i = 0; i < words.length(); i++) {
+      JSONObject w = words.optJSONObject(i);
+      if (w != null) ids.add(w.optInt("speaker", 0));
+    }
+    groupWords(words, out, speakerLabels(ids));
+  }
+
+  static void groupWords(JSONArray words, List<Segment> out, Map<Integer, String> labels) {
     int currentSpeaker = -1;
     long start = 0;
     double prevEnd = -1;
@@ -249,7 +307,7 @@ final class SpeechEngines {
                   || (prevEnd >= 0 && wStart - prevEnd > 2.0)
                   || sentenceEnd);
       if (change) {
-        out.add(new Segment(start, speakerFor(currentSpeaker), text.toString()));
+        out.add(new Segment(start, labelFor(labels, currentSpeaker), text.toString()));
         text.setLength(0);
         currentSpeaker = -1;
       }
@@ -261,7 +319,7 @@ final class SpeechEngines {
       prevEnd = wEnd;
     }
     if (currentSpeaker >= 0 && text.length() > 0)
-      out.add(new Segment(start, speakerFor(currentSpeaker), text.toString()));
+      out.add(new Segment(start, labelFor(labels, currentSpeaker), text.toString()));
   }
 
   static char lastChar(StringBuilder sb) {

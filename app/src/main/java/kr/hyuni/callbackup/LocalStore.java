@@ -272,8 +272,18 @@ final class LocalStore {
     Set<String> matched = new HashSet<>();
     java.util.Map<String, String> meta = loadMeta(c);
     boolean[] metaDirty = {false};
+    // 앱 '녹음' 탭에서 따로 보여 주는 현장 녹음은 통화녹음 목록에 겹쳐 넣지 않는다.
+    Set<String> recordedPaths = Recordings.recordedPaths(c);
+    Set<String> recordedIds = Recordings.recordedIds(c);
     for (File f : files) {
       if (f == null || !f.isFile() || !isAudioName(f.getName())) continue;
+      String canon;
+      try {
+        canon = f.getCanonicalPath();
+      } catch (Exception e) {
+        canon = f.getAbsolutePath();
+      }
+      if (recordedPaths.contains(canon)) continue;
       String name = f.getName();
       String id = resolveId(c, f, meta, metaDirty);
       matched.add(id.substring(PREFIX.length()).toLowerCase(Locale.ROOT));
@@ -314,6 +324,7 @@ final class LocalStore {
         String hex = n.substring(0, n.length() - 4).toLowerCase(Locale.ROOT);
         if (hex.isEmpty() || matched.contains(hex) || !hex.matches("[a-f0-9]+")) continue;
         String id = PREFIX + hex;
+        if (recordedIds.contains(id)) continue;
         String text = read(c, id);
         if (text.trim().isEmpty()) continue;
         long modified = tf.lastModified();

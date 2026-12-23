@@ -1,9 +1,14 @@
 package kr.hyuni.callbackup;
 
+import android.Manifest;
 import android.animation.ValueAnimator;
+import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
+import android.content.ClipData;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
+import android.net.Uri;
 import android.os.*;
 import android.provider.Settings;
 import android.speech.RecognizerIntent;
@@ -68,6 +73,42 @@ public final class InboxActivity extends ChatBase {
   TutorialDemoView demoScreens;
   View demoOverlay;
   boolean pendingBatteryGate, pendingAiOnboarding;
+
+  // v1.1: 하단 아이콘 탭(통화녹음 ↔ 녹음) · 현장 녹음 목록 · 녹음 중 배너 · 노란 마이크 버튼
+  static final int ROOM_REC = 15;
+  static final int LIVE_REC = 16;
+  static final int REQ_IMPORT_FILES = 24;
+  static final int REQ_IMPORT_PERM = 25;
+  static final int REQ_AUDIO = 21;
+  static final int REQ_ALLFILES = 22;
+  static final int REQ_WRITE = 23;
+  boolean pendingFolderImport;
+  int tab = 0;
+  boolean skeletonOn, pendingRecordStart, pendingAllFiles, recListenerOn, recLoading, recWasActive;
+  int seenFullSeq;
+  LinearLayout tabBar, recContainer, recBanner;
+  LinearLayout tabCallView, tabMicView;
+  ImageView tabCallIcon, tabMicIcon;
+  View tabCallDot, tabMicDot;
+  TextView recBannerText, recStatus;
+  FrameLayout recFab;
+  ImageView recFabIcon;
+  ListView recList;
+  FrameLayout recFrame;
+  final ArrayList<Recordings.Item> recItems = new ArrayList<>();
+  final ExecutorService recPool = Executors.newSingleThreadExecutor();
+  final Handler recTicker = new Handler(Looper.getMainLooper());
+  final Recorder.Listener recListener = this::onRecorderChanged;
+  // v1.1: 녹음 탭 다중 선택 모드(꾹 누르면 시작) · 하단 공유/삭제 알약 버튼
+  boolean recSelecting;
+  final Set<String> recSelectedIds = new LinkedHashSet<>();
+  LinearLayout recActionBar;
+  TextView recSharePill, recDeletePill;
+  // v1.1: 통화 탭 다중 선택 모드(꾹 누르면 시작) · 하단 삭제 알약 버튼
+  boolean callSelecting;
+  final Set<String> callSelectedIds = new LinkedHashSet<>();
+  LinearLayout callActionBar;
+  TextView callDeletePill;
 
   static final class Entry {
     String title, id, audio, name, when, version, preview, excerpt, summary;
@@ -136,6 +177,929 @@ public final class InboxActivity extends ChatBase {
     }
   }
 
+  // ───────────────────────── v1.1 현장 녹음(녹음 탭) ─────────────────────────
+
+  // 통화녹음 목록과 똑같은 모양(아바타·제목·날짜·한 줄 요약 미리보기)의 녹음 행.
+  final Rows recRows =
+      new Rows() {
+        public int getCount() {
+          return recItems.size();
+        }
+
+        public View getView(int i, View old, ViewGroup p) {
+          Recordings.Item it = recItems.get(i);
+          LinearLayout wrap = box(false);
+          LinearLayout row = box(true);
+          boolean selecting = recSelecting;
+          boolean picked = selecting && recSelectedIds.contains(it.id);
+          row.setPadding(dp(selecting ? 12 : 18), dp(13), dp(17), dp(13));
+          if (picked) row.setBackgroundColor(theme.accentSoft);
+          if (selecting) {
+            TextView check = new TextView(InboxActivity.this);
+            check.setGravity(Gravity.CENTER);
+            check.setTextSize(14);
+            check.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+            check.setTextColor(theme.onAccent);
+            android.graphics.drawable.GradientDrawable cg =
+                new android.graphics.drawable.GradientDrawable();
+            cg.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+            cg.setColor(picked ? theme.accent : 0x00000000);
+            cg.setStroke(Math.max(1, dp(2)), picked ? theme.accent : theme.sub);
+            check.setBackground(cg);
+            check.setText(picked ? "✓" : "");
+            check.setContentDescription(picked ? "선택됨" : "선택 안 됨");
+            LinearLayout.LayoutParams ckl = new LinearLayout.LayoutParams(dp(24), dp(24));
+            ckl.rightMargin = dp(10);
+            row.addView(check, 0, ckl);
+          }
+          FrameLayout avatar = new FrameLayout(InboxActivity.this);
+          avatar.setBackground(shape(theme.accentSoft, 26));
+          ImageView icon = new ImageView(InboxActivity.this);
+          icon.setImageResource(R.drawable.ic_mic);
+          icon.setColorFilter(theme.ink);
+          avatar.addView(icon, new FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER));
+          row.addView(avatar, new LinearLayout.LayoutParams(dp(52), dp(52)));
+          LinearLayout body = box(false);
+          row.addView(body);
+          expand(body);
+          body.setPadding(dp(14), 0, 0, 0);
+          LinearLayout head = box(true);
+          body.addView(head);
+          TextView who = label(head, it.title, 17, theme.ink, true);
+          who.setSingleLine();
+          who.setEllipsize(TextUtils.TruncateAt.END);
+          if (it.speakerCount >= 2) {
+            TextView cnt = label(head, it.speakerCount + "명", 10, theme.ink, true);
+            cnt.setSingleLine();
+            cnt.setPadding(dp(7), dp(3), dp(7), dp(3));
+            cnt.setBackground(shape(theme.pillMint, 20));
+            LinearLayout.LayoutParams cl = new LinearLayout.LayoutParams(-2, -2);
+            cl.leftMargin = dp(6);
+            cl.rightMargin = dp(6);
+            cnt.setLayoutParams(cl);
+          }
+          View spacer = new View(InboxActivity.this);
+          head.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1));
+          label(head, it.when, 12, theme.sub, false);
+          String line = it.preview == null || it.preview.isEmpty() ? "전사 전 · 눌러서 정리해요" : it.preview;
+          TextView sub = label(body, line, 14, theme.sub, false);
+          sub.setMaxLines(2);
+          sub.setEllipsize(TextUtils.TruncateAt.END);
+          sub.setPadding(0, dp(4), 0, 0);
+          wrap.addView(row, new LinearLayout.LayoutParams(-1, -2));
+          View hair = new View(InboxActivity.this);
+          hair.setBackgroundColor(theme.hairline);
+          LinearLayout.LayoutParams hl = new LinearLayout.LayoutParams(-1, Math.max(1, dp(1)));
+          hl.leftMargin = dp(18 + 52 + 14);
+          wrap.addView(hair, hl);
+          return wrap;
+        }
+      };
+
+  LinearLayout tabItem(int iconRes, String desc, int which) {
+    LinearLayout col = box(false);
+    col.setGravity(Gravity.CENTER_HORIZONTAL);
+    col.setPadding(0, dp(7), 0, dp(6));
+    col.setContentDescription(desc);
+    ImageView icon = new ImageView(this);
+    icon.setImageResource(iconRes);
+    col.addView(icon, new LinearLayout.LayoutParams(dp(26), dp(26)));
+    View dot = new View(this);
+    LinearLayout.LayoutParams dl = new LinearLayout.LayoutParams(dp(4), dp(4));
+    dl.topMargin = dp(4);
+    col.addView(dot, dl);
+    if (which == 0) {
+      tabCallIcon = icon;
+      tabCallDot = dot;
+    } else {
+      tabMicIcon = icon;
+      tabMicDot = dot;
+    }
+    col.setOnClickListener(v -> selectTab(which));
+    return col;
+  }
+
+  // 하단 아이콘 탭 2개(글자 없음)와 녹음 탭 화면을 만든다. 기존 통화녹음 목록 위에는 손대지 않는다.
+  void buildTabs() {
+    recContainer = box(false);
+    recContainer.setBackgroundColor(theme.bg);
+    recContainer.setVisibility(View.GONE);
+    recBanner = box(true);
+    recBanner.setBackground(shape(theme.pillRed, 14));
+    recBanner.setPadding(dp(14), dp(10), dp(8), dp(10));
+    recBanner.setVisibility(View.GONE);
+    recBanner.setOnClickListener(v -> openRecordingWindow());
+
+    // 1분 조각 전사 켜기/끄기(API 절약). 기본값은 꺼짐 — 정지 후 전체 전사는 그대로 돈다.
+    LinearLayout chunkRow = box(true);
+    chunkRow.setPadding(dp(18), dp(9), dp(18), dp(4));
+    LinearLayout chunkCol = box(false);
+    TextView chunkTitle = label(chunkCol, "1분 조각 전사 · API 절약", 14, theme.ink, true);
+    chunkTitle.setContentDescription("1분 조각 전사 · API 절약");
+    label(
+        chunkCol,
+        "켜면 1분마다 조각을 미리 전사해요 · 꺼도 정지 후 전체 전사는 그대로예요",
+        11,
+        theme.sub,
+        false);
+    chunkRow.addView(chunkCol, new LinearLayout.LayoutParams(0, -2, 1));
+    // 폰 기본 녹음기 파일 불러오기(원본 보존 · 자동 API 호출 없음).
+    TextView importBtn = label(chunkRow, "불러오기", 12, theme.ink, true);
+    importBtn.setGravity(Gravity.CENTER);
+    importBtn.setPadding(dp(11), dp(7), dp(11), dp(7));
+    android.graphics.drawable.GradientDrawable ibg = shape(theme.surface, 14);
+    ibg.setStroke(Math.max(1, dp(1)), theme.cardBorder);
+    importBtn.setBackground(ibg);
+    importBtn.setContentDescription("폰 녹음 불러오기");
+    importBtn.setOnClickListener(v -> openImportSheet());
+    LinearLayout.LayoutParams iblp = new LinearLayout.LayoutParams(-2, -2);
+    iblp.rightMargin = dp(8);
+    importBtn.setLayoutParams(iblp);
+    Switch chunkSwitch = new Switch(this);
+    chunkSwitch.setChecked(Recorder.chunkTranscribeOn(this));
+    chunkSwitch.setContentDescription("1분 조각 전사 켜기 끄기");
+    ThemeUi.tintSwitch(chunkSwitch, theme);
+    chunkSwitch.setOnCheckedChangeListener(
+        (btn, checked) -> {
+          Recorder.setChunkTranscribe(this, checked);
+          toast(
+              checked
+                  ? "1분 조각 전사를 켰어요 · 1분마다 조각 전사해요"
+                  : "1분 조각 전사를 껐어요 · API 호출 없이 원본만 저장돼요");
+        });
+    chunkRow.addView(chunkSwitch, new LinearLayout.LayoutParams(-2, -2));
+    recContainer.addView(chunkRow, new LinearLayout.LayoutParams(-1, -2));
+
+    label(recBanner, "●", 12, 0xffe5484d, true);
+    recBannerText = label(recBanner, "녹음 중  00:00", 14, theme.ink, true);
+    recBannerText.setPadding(dp(6), 0, 0, 0);
+    recBannerText.setOnClickListener(v -> openRecordingWindow());
+    expand(recBannerText);
+    TextView stopBtn = label(recBanner, "정지", 13, 0xffffffff, true);
+    stopBtn.setGravity(Gravity.CENTER);
+    stopBtn.setPadding(dp(14), dp(7), dp(14), dp(7));
+    stopBtn.setBackground(shape(0xffe5484d, 16));
+    stopBtn.setOnClickListener(v -> Recorder.stop(this));
+    stopBtn.setLayoutParams(new LinearLayout.LayoutParams(-2, -2));
+    LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(-1, -2);
+    blp.setMargins(dp(16), dp(8), dp(16), dp(2));
+    recContainer.addView(recBanner, blp);
+
+    recStatus = new TextView(this);
+    recStatus.setTextColor(theme.sub);
+    recStatus.setTextSize(13);
+    recStatus.setPadding(dp(20), dp(8), dp(16), dp(8));
+    recContainer.addView(recStatus);
+
+    recFrame = new FrameLayout(this);
+    recList = new ListView(this);
+    recList.setBackgroundColor(theme.bg);
+    recList.setDivider(null);
+    recList.setPadding(0, dp(2), 0, dp(90));
+    recList.setClipToPadding(false);
+    recList.setAdapter(recRows);
+    recList.setOnItemClickListener(
+        (p, v, i, id) -> {
+          if (i < 0 || i >= recItems.size()) return;
+          if (recSelecting) {
+            toggleRecSelection(recItems.get(i).id);
+            return;
+          }
+          openRecording(recItems.get(i));
+        });
+    recList.setOnItemLongClickListener(
+        (p, v, i, id) -> {
+          if (i < 0 || i >= recItems.size()) return false;
+          if (v != null) v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+          recSelecting = true;
+          recSelectedIds.clear();
+          recSelectedIds.add(recItems.get(i).id);
+          updateRecSelectionUi();
+          return true;
+        });
+    recFrame.addView(recList, new FrameLayout.LayoutParams(-1, -1));
+
+    recFab = new FrameLayout(this);
+    recFab.setBackground(shape(YELLOW, 28));
+    recFab.setElevation(dp(6));
+    recFabIcon = new ImageView(this);
+    recFabIcon.setImageResource(R.drawable.ic_mic);
+    recFabIcon.setColorFilter(INK);
+    recFab.addView(recFabIcon, new FrameLayout.LayoutParams(dp(26), dp(26), Gravity.CENTER));
+    recFab.setContentDescription("녹음 시작");
+    FrameLayout.LayoutParams flp = new FrameLayout.LayoutParams(dp(56), dp(56), Gravity.END | Gravity.BOTTOM);
+    flp.setMargins(0, 0, dp(18), dp(20));
+    recFrame.addView(recFab, flp);
+    recFab.setOnClickListener(
+        v -> {
+          if (Recorder.isRecording()) Recorder.stop(this);
+          else startRecordingFlow();
+        });
+    // 1개 이상 선택했을 때만 나타나는 하단 알약 액션 바(공유 · 빨간 휴지통).
+    recActionBar = box(true);
+    recActionBar.setGravity(Gravity.CENTER);
+    recActionBar.setVisibility(View.GONE);
+    recSharePill = recPill("공유", R.drawable.ic_share, false);
+    recSharePill.setContentDescription("선택한 녹음 공유");
+    recSharePill.setOnClickListener(v -> shareSelectedRecordings());
+    recDeletePill = recPill("0개 삭제", R.drawable.ic_trash, true);
+    recDeletePill.setContentDescription("선택한 녹음 삭제");
+    recDeletePill.setOnClickListener(v -> confirmDeleteSelected());
+    LinearLayout.LayoutParams shlp = new LinearLayout.LayoutParams(-2, -2);
+    shlp.rightMargin = dp(10);
+    recActionBar.addView(recSharePill, shlp);
+    recActionBar.addView(recDeletePill, new LinearLayout.LayoutParams(-2, -2));
+    FrameLayout.LayoutParams ablp =
+        new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+    ablp.setMargins(0, 0, 0, dp(20));
+    recFrame.addView(recActionBar, ablp);
+    recContainer.addView(recFrame, new LinearLayout.LayoutParams(-1, 0, 1));
+    page.addView(recContainer, new LinearLayout.LayoutParams(-1, 0, 1));
+
+    // 통화 탭에서 1개 이상 선택했을 때만 나타나는 하단 삭제 알약 바.
+    callActionBar = box(true);
+    callActionBar.setGravity(Gravity.CENTER);
+    callActionBar.setVisibility(View.GONE);
+    callDeletePill = recPill("0개 삭제", R.drawable.ic_trash, true);
+    callDeletePill.setContentDescription("선택한 통화 삭제");
+    callDeletePill.setOnClickListener(v -> confirmDeleteSelectedCalls());
+    callActionBar.addView(callDeletePill, new LinearLayout.LayoutParams(-2, -2));
+    LinearLayout.LayoutParams calp = new LinearLayout.LayoutParams(-1, -2);
+    calp.setMargins(0, 0, 0, dp(6));
+    page.addView(callActionBar, calp);
+
+    tabBar = box(false);
+    tabBar.setBackgroundColor(theme.topBar);
+    View hair = new View(this);
+    hair.setBackgroundColor(theme.hairline);
+    tabBar.addView(hair, new LinearLayout.LayoutParams(-1, Math.max(1, dp(1))));
+    LinearLayout tabRow = box(true);
+    tabRow.setPadding(0, dp(2), 0, dp(2));
+    tabBar.addView(tabRow, new LinearLayout.LayoutParams(-1, -2));
+    tabCallView = tabItem(R.drawable.ic_call, "통화녹음", 0);
+    tabMicView = tabItem(R.drawable.ic_mic, "녹음", 1);
+    tabRow.addView(tabCallView, new LinearLayout.LayoutParams(0, -2, 1));
+    tabRow.addView(tabMicView, new LinearLayout.LayoutParams(0, -2, 1));
+    page.addView(tabBar, new LinearLayout.LayoutParams(-1, -2));
+    styleTabs();
+  }
+
+  void styleTabs() {
+    if (tabBar == null) return;
+    tabBar.setBackgroundColor(theme.topBar);
+    int sel = theme.ink, unsel = theme.sub;
+    tabCallIcon.setColorFilter(tab == 0 ? sel : unsel);
+    tabMicIcon.setColorFilter(tab == 1 ? sel : unsel);
+    tabCallDot.setBackground(shape(tab == 0 ? theme.ink : 0x00000000, 2));
+    tabMicDot.setBackground(shape(tab == 1 ? theme.ink : 0x00000000, 2));
+    tabCallView.setContentDescription(tab == 0 ? "통화녹음 · 선택됨" : "통화녹음");
+    tabMicView.setContentDescription(tab == 1 ? "녹음 · 선택됨" : "녹음");
+  }
+
+  // 같은 화면 안에서 목록 내용만 통화녹음 ↔ 녹음으로 바꾼다(액티비티 새로 만들지 않음).
+  void selectTab(int which) {
+    tab = which;
+    if (which != 1 && (recSelecting || !recSelectedIds.isEmpty())) {
+      recSelecting = false;
+      recSelectedIds.clear();
+      updateRecSelectionUi();
+    }
+    if (which != 0 && (callSelecting || !callSelectedIds.isEmpty())) {
+      callSelecting = false;
+      callSelectedIds.clear();
+      updateCallSelectionUi();
+    }
+    boolean calls = which == 0;
+    if (title != null) title.setText(calls ? "통화" : "녹음");
+    if (status != null) status.setVisibility(calls ? View.VISIBLE : View.GONE);
+    if (aiPanel != null) aiPanel.setVisibility(calls ? View.VISIBLE : View.GONE);
+    if (filterBar != null)
+      filterBar.setVisibility(calls && !partnerFilter.isEmpty() ? View.VISIBLE : View.GONE);
+    if (skeleton != null && list != null) {
+      if (calls) {
+        skeleton.setVisibility(skeletonOn ? View.VISIBLE : View.GONE);
+        list.setVisibility(skeletonOn ? View.GONE : View.VISIBLE);
+        if (skeletonOn) startPulse(skeleton);
+      } else {
+        if (pulseView == skeleton) stopPulse();
+        skeleton.setVisibility(View.GONE);
+        list.setVisibility(View.GONE);
+      }
+    }
+    if (searchButton != null) searchButton.setVisibility(calls ? View.VISIBLE : View.GONE);
+    if (searchRow != null) {
+      if (!calls) searchRow.setVisibility(View.GONE);
+      else if (query != null && !query.getText().toString().trim().isEmpty())
+        searchRow.setVisibility(View.VISIBLE);
+    }
+    if (recContainer != null) recContainer.setVisibility(calls ? View.GONE : View.VISIBLE);
+    styleTabs();
+    updateSearchSkeleton();
+    if (filterBar != null && calls && !partnerFilter.isEmpty()) {
+      // 검색 중에 다른 탭을 다녀와도 칩이 다시 보이게
+      filterBar.setVisibility(View.VISIBLE);
+    }
+    if (!calls) {
+      if (recStatus != null && recItems.isEmpty()) showRecordingsStatus();
+      refreshRecordings();
+      refreshRecordingState();
+    }
+  }
+
+  // 색인(recordings.json)과 정리본(.txt)을 읽어 녹음 목록을 새로 그린다.
+  void refreshRecordings() {
+    if (recList == null || recLoading) return;
+    recLoading = true;
+    recPool.execute(
+        () -> {
+          List<Recordings.Item> items = Recordings.list(InboxActivity.this);
+          ui(
+              () -> {
+                recLoading = false;
+                if (isDestroyed() || isFinishing()) return;
+                recItems.clear();
+                recItems.addAll(items);
+                if (recSelecting) {
+                  Set<String> alive = new HashSet<>();
+                  for (Recordings.Item it : recItems) alive.add(it.id);
+                  recSelectedIds.retainAll(alive);
+                  if (recSelectedIds.isEmpty()) recSelecting = false;
+                }
+                recRows.notifyDataSetChanged();
+                showRecordingsStatus();
+                if (recSelecting || recActionBar != null && recActionBar.getVisibility() == View.VISIBLE) {
+                  updateRecSelectionUi();
+                }
+              });
+        });
+  }
+
+  void showRecordingsStatus() {
+    if (recStatus == null) return;
+    if (recItems.isEmpty()) recStatus.setText("아직 녹음이 없어요 · 노란 마이크를 눌러 시작해 보세요");
+    else recStatus.setText("녹음 " + recItems.size() + "건 · 폰 안에만 저장돼요");
+  }
+
+  // ── 녹음 탭 다중 선택 · 하단 공유/삭제 알약 ──
+
+  TextView recPill(String text, int iconRes, boolean danger) {
+    TextView t = new TextView(this);
+    t.setText(text);
+    t.setTextSize(15);
+    t.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+    t.setGravity(Gravity.CENTER);
+    t.setSingleLine(true);
+    t.setPadding(dp(18), dp(12), dp(18), dp(12));
+    t.setCompoundDrawablesWithIntrinsicBounds(iconRes, 0, 0, 0);
+    t.setCompoundDrawablePadding(dp(7));
+    t.setElevation(dp(4));
+    styleRecPill(t, danger);
+    return t;
+  }
+
+  void styleRecPill(TextView t, boolean danger) {
+    if (t == null) return;
+    int bg = danger ? 0xffe5484d : theme.surface;
+    int fg = danger ? 0xffffffff : theme.ink;
+    android.graphics.drawable.GradientDrawable g = shape(bg, 26);
+    if (!danger) g.setStroke(Math.max(1, dp(1)), theme.cardBorder);
+    t.setBackground(g);
+    t.setTextColor(fg);
+    t.setCompoundDrawableTintList(ColorStateList.valueOf(fg));
+  }
+
+  void toggleRecSelection(String id) {
+    if (id == null || id.isEmpty()) return;
+    if (!recSelectedIds.remove(id)) recSelectedIds.add(id);
+    if (recSelectedIds.isEmpty()) recSelecting = false;
+    updateRecSelectionUi();
+  }
+
+  void exitRecSelection() {
+    if (!recSelecting && recSelectedIds.isEmpty()) return;
+    recSelecting = false;
+    recSelectedIds.clear();
+    updateRecSelectionUi();
+  }
+
+  void updateRecSelectionUi() {
+    boolean on = recSelecting && tab == 1 && !recSelectedIds.isEmpty();
+    if (!on) {
+      recSelecting = false;
+      recSelectedIds.clear();
+    }
+    if (recActionBar != null) recActionBar.setVisibility(on ? View.VISIBLE : View.GONE);
+    if (recDeletePill != null) recDeletePill.setText(recSelectedIds.size() + "개 삭제");
+    if (recFab != null) recFab.setVisibility(on ? View.GONE : View.VISIBLE);
+    if (title != null && tab == 1) title.setText(on ? recSelectedIds.size() + "개 선택" : "녹음");
+    if (recList != null) recList.setPadding(0, dp(2), 0, on ? dp(96) : dp(90));
+    if (recRows != null) recRows.notifyDataSetChanged();
+  }
+
+  List<Recordings.Item> selectedRecItems() {
+    List<Recordings.Item> out = new ArrayList<>();
+    for (Recordings.Item it : recItems) if (recSelectedIds.contains(it.id)) out.add(it);
+    return out;
+  }
+
+  void shareSelectedRecordings() {
+    List<Recordings.Item> picked = selectedRecItems();
+    if (picked.isEmpty()) return;
+    if (picked.size() == 1) {
+      RecordingShare.Target t = RecordingShare.Target.of(picked.get(0));
+      exitRecSelection();
+      RecordingShare.openSheet(this, t);
+      return;
+    }
+    List<RecordingShare.Target> targets = new ArrayList<>();
+    for (Recordings.Item it : picked) targets.add(RecordingShare.Target.of(it));
+    RecordingShare.shareAudioFiles(this, targets);
+  }
+
+  void confirmDeleteSelected() {
+    final List<Recordings.Item> picked = selectedRecItems();
+    if (picked.isEmpty()) return;
+    final int n = picked.size();
+    new AlertDialog.Builder(this)
+        .setMessage("선택한 " + n + "개 녹음을 삭제할까요?\n원본 파일과 전사본·브리핑이 함께 삭제돼요.")
+        .setNegativeButton("취소", null)
+        .setPositiveButton("삭제", (d, w) -> deleteSelectedRecordings(picked))
+        .show();
+  }
+
+  void deleteSelectedRecordings(List<Recordings.Item> picked) {
+    final List<String> ids = new ArrayList<>();
+    for (Recordings.Item it : picked) ids.add(it.id);
+    recPool.execute(
+        () -> {
+          int n = 0;
+          try {
+            n = Recordings.deleteIds(InboxActivity.this, new LinkedHashSet<>(ids));
+          } catch (Exception ignored) {
+          }
+          final int count = n;
+          ui(
+              () -> {
+                recSelecting = false;
+                recSelectedIds.clear();
+                updateRecSelectionUi();
+                toast(count > 0 ? count + "개 삭제했어요" : "삭제한 녹음이 없어요");
+                refreshRecordings();
+              });
+        });
+  }
+
+  // ── 통화 탭 다중 선택 · 하단 삭제 알약 ──
+
+  void enterCallSelection(String id) {
+    if (id == null || id.isEmpty()) return;
+    callSelecting = true;
+    callSelectedIds.clear();
+    callSelectedIds.add(id);
+    updateCallSelectionUi();
+  }
+
+  void toggleCallSelection(String id) {
+    if (id == null || id.isEmpty()) return;
+    if (!callSelectedIds.remove(id)) callSelectedIds.add(id);
+    if (callSelectedIds.isEmpty()) callSelecting = false;
+    updateCallSelectionUi();
+  }
+
+  void exitCallSelection() {
+    if (!callSelecting && callSelectedIds.isEmpty()) return;
+    callSelecting = false;
+    callSelectedIds.clear();
+    updateCallSelectionUi();
+  }
+
+  void updateCallSelectionUi() {
+    boolean on = callSelecting && tab == 0 && !callSelectedIds.isEmpty();
+    if (!on) {
+      callSelecting = false;
+      callSelectedIds.clear();
+    }
+    if (callActionBar != null) callActionBar.setVisibility(on ? View.VISIBLE : View.GONE);
+    if (callDeletePill != null) callDeletePill.setText(callSelectedIds.size() + "개 삭제");
+    if (title != null && tab == 0) title.setText(on ? callSelectedIds.size() + "개 선택" : "통화");
+    if (list != null) list.setPadding(0, dp(5), 0, on ? dp(84) : dp(16));
+    if (rows != null) rows.notifyDataSetChanged();
+  }
+
+  List<Entry> selectedCallEntries() {
+    List<Entry> out = new ArrayList<>();
+    for (Entry e : shown) if (callSelectedIds.contains(e.id)) out.add(e);
+    // 검색 중이라 shown 에 없는 선택 항목이 있으면 all 에서도 찾는다.
+    if (out.size() < callSelectedIds.size()) {
+      for (Entry e : all) if (callSelectedIds.contains(e.id) && !out.contains(e)) out.add(e);
+    }
+    return out;
+  }
+
+  void confirmDeleteSelectedCalls() {
+    final List<Entry> picked = selectedCallEntries();
+    if (picked.isEmpty()) return;
+    final int n = picked.size();
+    new AlertDialog.Builder(this)
+        .setMessage(
+            "선택한 "
+                + n
+                + "개 통화를 삭제할까요?\nDrive 오디오와 대화 정리가 휴지통으로 이동돼요.")
+        .setNegativeButton("취소", null)
+        .setPositiveButton("삭제", (d, w) -> deleteSelectedCalls(picked))
+        .show();
+  }
+
+  void deleteSelectedCalls(List<Entry> picked) {
+    final String who = owner == null ? "" : owner;
+    final Drive d = drive;
+    final List<Entry> targets = new ArrayList<>(picked);
+    worker.execute(
+        () -> {
+          int full = 0, partial = 0;
+          // 실제로 정리본이 지워진(목록·캐시에서 빼도 되는) id 만 모은다.
+          final Set<String> succeededIds = new LinkedHashSet<>();
+          for (Entry e : targets) {
+            try {
+              Drive conn = d;
+              if (!LocalStore.isLocal(e.id) && conn == null)
+                conn = new Drive(InboxActivity.this);
+              int res =
+                  CallDelete.delete(
+                      InboxActivity.this,
+                      conn,
+                      who,
+                      e.id,
+                      e.audio,
+                      e.name,
+                      e.size,
+                      e.version);
+              if (res == CallDelete.DELETED_FULL) {
+                full++;
+                succeededIds.add(e.id);
+              } else if (res == CallDelete.DELETED_PARTIAL) {
+                partial++;
+                succeededIds.add(e.id);
+              }
+            } catch (Exception ignored) {
+            }
+          }
+          final int done = full;
+          final int partialCount = partial;
+          ui(
+              () -> {
+                callSelecting = false;
+                callSelectedIds.clear();
+                if (!succeededIds.isEmpty()) {
+                  all.removeIf(e -> succeededIds.contains(e.id));
+                  shown.removeIf(e -> succeededIds.contains(e.id));
+                  if (owner != null && !owner.isEmpty()) {
+                    final String snapshotWho = owner;
+                    final List<Entry> snapshot = new ArrayList<>(all);
+                    worker.execute(() -> writeCache(snapshotWho, snapshot));
+                  }
+                }
+                updateCallSelectionUi();
+                rows.notifyDataSetChanged();
+                status.setText(fullStatus());
+                int failed = targets.size() - done;
+                if (failed == 0) toast(done + "개 삭제했어요");
+                else if (done > 0) toast(done + "개 삭제했어요 · " + failed + "개 실패");
+                else if (partialCount > 0)
+                  toast("대화 정리만 삭제했어요 · 오디오 " + partialCount + "개 실패");
+                else toast("삭제하지 못했어요 · 잠시 뒤 다시 시도해 주세요");
+              });
+        });
+  }
+
+  void openRecording(Recordings.Item it) {
+    Intent i =
+        new Intent(this, RoomActivity.class)
+            .putExtra("id", it.id)
+            .putExtra("audio", it.path)
+            .putExtra("title", it.title)
+            .putExtra("date", it.startedAt)
+            .putExtra("size", new java.io.File(it.path).length())
+            .putExtra("owner", "")
+            .putExtra("noAuto", it.imported)
+            .putExtra("recording", true);
+    startActivityForResult(i, ROOM_REC);
+  }
+
+  // ── 폰 기본 녹음기 파일 불러오기 ──
+
+  void openImportSheet() {
+    if (isFinishing() || isDestroyed()) return;
+    Sheet s =
+        Sheet.open(
+            this,
+            "녹음 불러오기",
+            "폰에 있는 녹음 파일을 목록에 추가해요. 불러온 뒤 자동으로 전사하지 않으니 방에서 필요할 때 다시 정리를 눌러 주세요.");
+    s.row(
+        "기본 녹음 폴더에서 고르기",
+        "Recordings · 삼성 녹음기 폴더의 아직 없는 파일",
+        null,
+        0,
+        this::showImportFolderPicker);
+    s.row(
+        "파일 직접 선택",
+        "저장소에서 음성 파일 고르기 (여러 개 선택 가능)",
+        null,
+        0,
+        this::startImportFilePicker);
+    s.caption(
+        "폴더에서 고른 파일은 원본을 그대로 두고 목록에만 연결해요. 파일을 직접 고른 경우에만 앱 전용 폴더에 사본을 만들어요.");
+  }
+
+  void showImportFolderPicker() {
+    if (Build.VERSION.SDK_INT >= 23) {
+      String perm =
+          Build.VERSION.SDK_INT >= 33
+              ? "android.permission.READ_MEDIA_AUDIO"
+              : Manifest.permission.READ_EXTERNAL_STORAGE;
+      boolean allAccess = Build.VERSION.SDK_INT >= 30 && Environment.isExternalStorageManager();
+      if (!allAccess && checkSelfPermission(perm) != PackageManager.PERMISSION_GRANTED) {
+        pendingFolderImport = true;
+        requestPermissions(new String[] {perm}, REQ_IMPORT_PERM);
+        return;
+      }
+    }
+    recPool.execute(
+        () -> {
+          List<File> files = Recordings.listUnregistered(InboxActivity.this);
+          ui(
+              () -> {
+                if (isDestroyed() || isFinishing()) return;
+                if (files.isEmpty()) {
+                  toast("새로 불러올 녹음 파일이 없어요");
+                  return;
+                }
+                showImportFolderDialog(files);
+              });
+        });
+  }
+
+  static String fileSize(long bytes) {
+    if (bytes < 1024) return bytes + "B";
+    if (bytes < 1024 * 1024) return String.format(Locale.ROOT, "%.0fKB", bytes / 1024.0);
+    return String.format(Locale.ROOT, "%.1fMB", bytes / (1024.0 * 1024.0));
+  }
+
+  void showImportFolderDialog(List<File> files) {
+    int n = files.size();
+    final CharSequence[] labels = new CharSequence[n];
+    final boolean[] checked = new boolean[n];
+    java.text.SimpleDateFormat fmt =
+        new java.text.SimpleDateFormat("M/d HH:mm", Locale.KOREA);
+    for (int i = 0; i < n; i++) {
+      File f = files.get(i);
+      labels[i] =
+          f.getName()
+              + " · "
+              + fmt.format(new Date(f.lastModified()))
+              + " · "
+              + fileSize(f.length());
+    }
+    new AlertDialog.Builder(this)
+        .setTitle("불러올 녹음 고르기 (" + n + "개)")
+        .setMultiChoiceItems(labels, checked, (d, which, isChecked) -> checked[which] = isChecked)
+        .setNegativeButton("취소", null)
+        .setPositiveButton(
+            "불러오기",
+            (d, w) -> {
+              List<File> picked = new ArrayList<>();
+              for (int i = 0; i < n; i++) if (checked[i]) picked.add(files.get(i));
+              if (picked.isEmpty()) {
+                toast("불러올 파일을 골라 주세요");
+                return;
+              }
+              importFilesFromFolder(picked);
+            })
+        .show();
+  }
+
+  void importFilesFromFolder(List<File> picked) {
+    recPool.execute(
+        () -> {
+          int count = 0;
+          for (File f : picked) {
+            try {
+              if (!Recordings.importFile(InboxActivity.this, f).isEmpty()) count++;
+            } catch (Exception ignored) {
+            }
+          }
+          final int done = count;
+          ui(
+              () -> {
+                toast(done > 0 ? done + "개 불러왔어요" : "불러오지 못했어요");
+                if (done > 0) refreshRecordings();
+              });
+        });
+  }
+
+  void startImportFilePicker() {
+    try {
+      Intent i =
+          new Intent(Intent.ACTION_OPEN_DOCUMENT)
+              .addCategory(Intent.CATEGORY_OPENABLE)
+              .setType("*/*")
+              .putExtra(Intent.EXTRA_MIME_TYPES, new String[] {"audio/*"})
+              .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+      startActivityForResult(i, REQ_IMPORT_FILES);
+    } catch (Exception e) {
+      toast("파일 선택기를 열지 못했어요");
+    }
+  }
+
+  void importPickedUris(List<Uri> uris) {
+    recPool.execute(
+        () -> {
+          int count = 0;
+          for (Uri u : uris) {
+            try {
+              if (u != null && !Recordings.importUri(InboxActivity.this, u).isEmpty()) count++;
+            } catch (Exception ignored) {
+            }
+          }
+          final int done = count;
+          ui(
+              () -> {
+                toast(done > 0 ? done + "개 불러왔어요" : "불러오지 못했어요");
+                if (done > 0) refreshRecordings();
+              });
+        });
+  }
+
+  // 녹음 중 상태를 배너·노란 버튼에 반영한다.
+  void onRecorderChanged() {
+    if (isFinishing() || isDestroyed()) return;
+    boolean wasActive = recWasActive;
+    refreshRecordingState();
+    if (tab == 1 && wasActive && !Recorder.isRecording() && !Recorder.isFinalizing()) {
+      recWasActive = false;
+      refreshRecordings();
+    }
+    // 정지 후 자동 전체 재전사가 끝나면 목록 미리보기를 다시 읽는다.
+    if (seenFullSeq != Recorder.fullDoneSeq) {
+      seenFullSeq = Recorder.fullDoneSeq;
+      if (tab == 1) refreshRecordings();
+    }
+    String err = Recorder.error;
+    if (err != null && !err.isEmpty()) {
+      Recorder.error = "";
+      toast(err);
+    }
+    String discard = Recorder.lastDiscardReason();
+    if (discard != null && !discard.isEmpty()) {
+      Recorder.clearDiscardReason();
+      toast(discard);
+    }
+  }
+
+  void refreshRecordingState() {
+    if (recFab == null) return;
+    boolean rec = Recorder.isRecording();
+    if (rec || Recorder.isFinalizing()) recWasActive = true;
+    if (recFabIcon != null) {
+      recFabIcon.setImageResource(rec ? R.drawable.ic_stop : R.drawable.ic_mic);
+      recFabIcon.setColorFilter(INK);
+    }
+    recFab.setContentDescription(rec ? "녹음 정지" : "녹음 시작");
+    recBanner.setVisibility(rec ? View.VISIBLE : View.GONE);
+    recTicker.removeCallbacksAndMessages(null);
+    if (rec) {
+      updateBannerText();
+      recTicker.postDelayed(
+          new Runnable() {
+            public void run() {
+              if (Recorder.isRecording()) {
+                updateBannerText();
+                recTicker.postDelayed(this, 500);
+              }
+            }
+          },
+          500);
+    }
+  }
+
+  void updateBannerText() {
+    if (recBannerText == null) return;
+    recBannerText.setText("녹음 중  " + Recorder.clock(System.currentTimeMillis() - Recorder.startedAt()));
+  }
+
+  // 노란 마이크 버튼: 권한 확인 → (필요하면) 폴더 접근 안내 → 녹음 시작.
+  void startRecordingFlow() {
+    if (Recorder.isRecording()) return;
+    if (Build.VERSION.SDK_INT >= 23
+        && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+      pendingRecordStart = true;
+      requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, REQ_AUDIO);
+      return;
+    }
+    if (Build.VERSION.SDK_INT < 30
+        && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            != PackageManager.PERMISSION_GRANTED) {
+      pendingRecordStart = true;
+      requestPermissions(new String[] {Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQ_WRITE);
+      return;
+    }
+    if (!Recordings.targetUsable(this)) {
+      pendingRecordStart = true;
+      new AlertDialog.Builder(this)
+          .setTitle("녹음 폴더에 저장")
+          .setMessage(
+              "삼성 녹음기 폴더(Recordings)에 저장하려면 '모든 파일 접근' 권한이 필요해요."
+                  + " 허용하지 않으면 이 앱 전용 폴더에 저장돼요.")
+          .setPositiveButton(
+              "설정에서 허용",
+              (d, w) -> {
+                pendingAllFiles = true;
+                try {
+                  startActivityForResult(
+                      new Intent(
+                          Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                          Uri.parse("package:" + getPackageName())),
+                      REQ_ALLFILES);
+                } catch (Exception e) {
+                  try {
+                    startActivityForResult(
+                        new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION),
+                        REQ_ALLFILES);
+                  } catch (Exception ignored) {
+                    onAllFilesReturn();
+                  }
+                }
+              })
+          .setNegativeButton("앱 폴더에 저장", (d, w) -> onAllFilesReturn())
+          .setOnCancelListener(d -> pendingRecordStart = false)
+          .show();
+      return;
+    }
+    beginRecording();
+  }
+
+  void onAllFilesReturn() {
+    if (!pendingRecordStart) return;
+    pendingRecordStart = false;
+    if (Recorder.isRecording()) return;
+    beginRecording();
+    if (!Recordings.targetUsable(this)) toast("권한이 없어 앱 전용 폴더에 저장해요");
+  }
+
+  void beginRecording() {
+    pendingRecordStart = false;
+    if (Recorder.isRecording()) return;
+    selectTab(1);
+    Recorder.start(this);
+    openRecordingWindow();
+    page.postDelayed(this::refreshRecordingState, 300);
+  }
+
+  // 전용 녹음 창(현장 녹음). 창만 닫아도 녹음은 포그라운드 서비스에서 계속되고,
+  // 녹음 중 배너를 누르면 이 창으로 다시 들어간다.
+  void openRecordingWindow() {
+    if (isFinishing() || isDestroyed()) return;
+    try {
+      startActivityForResult(new Intent(this, RecordingActivity.class), LIVE_REC);
+    } catch (Exception ignored) {
+    }
+  }
+
+  @Override
+  public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
+    super.onRequestPermissionsResult(code, perms, results);
+    if (code == REQ_IMPORT_PERM) {
+      boolean granted =
+          results != null
+              && results.length > 0
+              && results[0] == PackageManager.PERMISSION_GRANTED;
+      boolean want = pendingFolderImport;
+      pendingFolderImport = false;
+      if (want && granted) showImportFolderPicker();
+      else if (want)
+        toast("녹음 폴더를 읽으려면 파일 접근 권한이 필요해요 · 파일 직접 선택을 이용해 주세요");
+      return;
+    }
+    if (code == REQ_WRITE) {
+      if (pendingRecordStart) {
+        pendingRecordStart = false;
+        startRecordingFlow();
+      }
+      return;
+    }
+    if (code != REQ_AUDIO) return;
+    boolean granted =
+        Build.VERSION.SDK_INT < 23
+            || checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+    if (granted && pendingRecordStart) {
+      pendingRecordStart = false;
+      startRecordingFlow();
+    } else if (!granted) {
+      pendingRecordStart = false;
+      toast("녹음하려면 마이크 권한이 필요해요");
+    }
+  }
+
   File cacheFile() {
     return new File(getFilesDir(), "inbox_cache.json");
   }
@@ -148,9 +1112,58 @@ public final class InboxActivity extends ChatBase {
 
         public View getView(int i, View old, ViewGroup p) {
           Entry e = shown.get(i);
-          SwipeCallRow swipe = new SwipeCallRow(InboxActivity.this, theme.bg);
-          LinearLayout row = box(true);
-          row.setPadding(dp(18), dp(13), dp(17), dp(13));
+          SwipeCallRow swipe;
+          LinearLayout row;
+          LinearLayout wrap;
+          View hair;
+          boolean reused = false;
+          if (old instanceof LinearLayout
+              && ((LinearLayout) old).getChildCount() == 2
+              && ((LinearLayout) old).getChildAt(0) instanceof SwipeCallRow
+              && ((SwipeCallRow) ((LinearLayout) old).getChildAt(0)).content
+                  instanceof LinearLayout) {
+            // ListView가 돌려준 이전 줄(바깥 LinearLayout) 안의 스와이프 줄과 내용 줄을 그대로 쓴다.
+            wrap = (LinearLayout) old;
+            swipe = (SwipeCallRow) wrap.getChildAt(0);
+            row = (LinearLayout) swipe.content;
+            hair = wrap.getChildAt(1);
+            swipe.removeCallbacks(swipe.longPress);
+            swipe.longFired = false;
+            swipe.downX = 0f;
+            swipe.downY = 0f;
+            swipe.callback = null;
+            swipe.reset();
+            row.removeAllViews();
+            reused = true;
+          } else {
+            swipe = new SwipeCallRow(InboxActivity.this, theme.bg);
+            row = box(true);
+            wrap = box(false);
+            hair = new View(InboxActivity.this);
+            hair.setBackgroundColor(theme.hairline);
+          }
+          boolean selecting = callSelecting;
+          boolean picked = selecting && callSelectedIds.contains(e.id);
+          row.setPadding(dp(selecting ? 12 : 18), dp(13), dp(17), dp(13));
+          if (picked) row.setBackgroundColor(theme.accentSoft);
+          if (selecting) {
+            TextView check = new TextView(InboxActivity.this);
+            check.setGravity(Gravity.CENTER);
+            check.setTextSize(14);
+            check.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+            check.setTextColor(theme.onAccent);
+            android.graphics.drawable.GradientDrawable cg =
+                new android.graphics.drawable.GradientDrawable();
+            cg.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+            cg.setColor(picked ? theme.accent : 0x00000000);
+            cg.setStroke(Math.max(1, dp(2)), picked ? theme.accent : theme.sub);
+            check.setBackground(cg);
+            check.setText(picked ? "✓" : "");
+            check.setContentDescription(picked ? "선택됨" : "선택 안 됨");
+            LinearLayout.LayoutParams ckl = new LinearLayout.LayoutParams(dp(24), dp(24));
+            ckl.rightMargin = dp(10);
+            row.addView(check, 0, ckl);
+          }
           profiles.add(row, e.title, 52);
           LinearLayout body = box(false);
           row.addView(body);
@@ -225,18 +1238,30 @@ public final class InboxActivity extends ChatBase {
                   }
                 });
           }
-          swipe.enabled = vault.p.getBoolean("swipeCall", true);
+          swipe.enabled = !selecting && vault.p.getBoolean("swipeCall", true);
           swipe.setOnSwipeCall(() -> requestCall(e));
-          // 스와이프가 아닌 일반 탭은 이 줄의 클릭으로 받아 대화방을 연다.
-          swipe.setOnClickListener(v -> openRoom(e, -1));
-          swipe.setContent(row);
-          LinearLayout wrap = box(false);
-          wrap.addView(swipe, new LinearLayout.LayoutParams(-1, -2));
-          View hair = new View(InboxActivity.this);
-          hair.setBackgroundColor(theme.hairline);
-          LinearLayout.LayoutParams hl = new LinearLayout.LayoutParams(-1, Math.max(1, dp(1)));
-          hl.leftMargin = dp(18 + 52 + 14);
-          wrap.addView(hair, hl);
+          // 스와이프가 아닌 일반 탭은 이 줄의 클릭으로 받아 대화방을 연다(선택 중에는 선택 토글).
+          swipe.setOnClickListener(
+              v -> {
+                if (callSelecting) toggleCallSelection(e.id);
+                else openRoom(e, -1);
+              });
+          swipe.setOnLongClickListener(
+              v -> {
+                if (callSelecting) toggleCallSelection(e.id);
+                else enterCallSelection(e.id);
+                return true;
+              });
+          if (reused) {
+            // 새로 만든 줄과 같은 최종 배경(setContent 의 pageBg)으로 맞춘다.
+            row.setBackgroundColor(swipe.pageBg);
+          } else {
+            swipe.setContent(row);
+            wrap.addView(swipe, new LinearLayout.LayoutParams(-1, -2));
+            LinearLayout.LayoutParams hl = new LinearLayout.LayoutParams(-1, Math.max(1, dp(1)));
+            hl.leftMargin = dp(18 + 52 + 14);
+            wrap.addView(hair, hl);
+          }
           return wrap;
         }
       };
@@ -301,26 +1326,19 @@ public final class InboxActivity extends ChatBase {
   String read(Drive d, Entry e) throws Exception {
     if (LocalStore.isLocal(e.id)) return LocalStore.read(this, e.id);
     if (e.textSize > Drive.MAX_TEXT) throw new IOException("too large");
-    if (!e.version.matches("[a-fA-F0-9]{64}")) return d.read(e.id);
-    File f = new File(getCacheDir(), "preview-" + e.version);
-    try {
-      if (f.isFile()) return new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
-    } catch (IOException ignored) {
-    }
+    if (!TranscriptStore.validVersion(e.version)) return d.read(e.id);
+    // 빠른 로딩: 영구 저장소(filesDir/transcripts) → 예전 cacheDir 순서로 먼저 찾는다.
+    String cached = TranscriptStore.read(getFilesDir(), getCacheDir(), e.version);
+    if (cached != null) return cached;
     String s = d.read(e.id);
     try {
       byte[] b = s.getBytes(StandardCharsets.UTF_8);
       if (Vault.hex(MessageDigest.getInstance("SHA-256").digest(b))
           .equalsIgnoreCase(e.version)) {
-        File tmp = File.createTempFile("txt", "part", getCacheDir());
-        try {
-          Files.write(tmp.toPath(), b);
-          tmp.renameTo(f);
-        } finally {
-          tmp.delete();
-        }
+        // 빠른 로딩 ON이면 영구 저장소에, OFF면 기존 cacheDir에 원자적으로 저장한다.
+        FastLoad.writePreview(this, vault, e.version, b);
       }
-    } catch (IOException ignored) {
+    } catch (Exception ignored) {
     }
     return s;
   }
@@ -332,10 +1350,8 @@ public final class InboxActivity extends ChatBase {
       return local == null || local.trim().isEmpty() ? null : local;
     }
     try {
-      if (e.version == null || !e.version.matches("[a-fA-F0-9]{64}")) return null;
-      File f = new File(getCacheDir(), "preview-" + e.version);
-      if (!f.isFile() || f.length() > 4000000) return null;
-      return new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+      if (!TranscriptStore.validVersion(e.version)) return null;
+      return TranscriptStore.read(getFilesDir(), getCacheDir(), e.version);
     } catch (Exception ex) {
       return null;
     }
@@ -390,6 +1406,14 @@ public final class InboxActivity extends ChatBase {
 
   void showSkeleton(boolean on) {
     if (skeleton == null || list == null) return;
+    skeletonOn = on;
+    if (tab != 0) {
+      if (pulseView == skeleton) stopPulse();
+      skeleton.setVisibility(View.GONE);
+      list.setVisibility(View.GONE);
+      updateSearchSkeleton();
+      return;
+    }
     if (on) {
       list.setVisibility(View.GONE);
       skeleton.setVisibility(View.VISIBLE);
@@ -430,6 +1454,10 @@ public final class InboxActivity extends ChatBase {
   // Shows the small 3-row skeleton below the Stage 1 results while Drive full-text / AI search runs.
   void updateSearchSkeleton() {
     if (searchSkeleton == null || query == null || skeleton == null) return;
+    if (tab != 0) {
+      if (searchSkeleton.getVisibility() == View.VISIBLE) searchSkeleton.setVisibility(View.GONE);
+      return;
+    }
     boolean querying = !query.getText().toString().trim().isEmpty();
     boolean show = querying && (bodyLoading || aiLoading) && skeleton.getVisibility() != View.VISIBLE;
     if (show) {
@@ -452,6 +1480,7 @@ public final class InboxActivity extends ChatBase {
     Backup.schedule(vault);
     Backlog.schedule(vault);
     SummaryBackfill.schedule(vault);
+    FastLoad.schedule(vault);
     // Flush edits left behind by a forced close, and refresh the optional remote prompt rules.
     PendingQueue.flush(this);
     PromptStore.refresh(this);
@@ -459,6 +1488,12 @@ public final class InboxActivity extends ChatBase {
     gearButton.setTextSize(25);
     // 테마가 다크로 저장돼 있으면 첫 실행부터 설정 아이콘이 보이도록 생성 시점에 글자색을 맞춘다.
     gearButton.setTextColor(theme.ink);
+    // 다중 선택 중에는 상단 제목(개수 표시)을 누르면 선택을 취소한다.
+    title.setOnClickListener(
+        v -> {
+          if (tab == 0 && callSelecting) exitCallSelection();
+          else if (tab == 1 && recSelecting) exitRecSelection();
+        });
     status = new TextView(this);
     status.setTextColor(theme.sub);
     status.setPadding(dp(20), dp(6), dp(16), dp(12));
@@ -525,10 +1560,24 @@ public final class InboxActivity extends ChatBase {
     list.setOnItemClickListener(
         (p, v, i, id) -> {
           if (i < 0 || i >= shown.size()) return;
-          openRoom(shown.get(i), -1);
+          Entry entry = shown.get(i);
+          if (callSelecting) {
+            toggleCallSelection(entry.id);
+            return;
+          }
+          openRoom(entry, -1);
+        });
+    list.setOnItemLongClickListener(
+        (p, v, i, id) -> {
+          if (i < 0 || i >= shown.size()) return false;
+          if (v != null) v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+          enterCallSelection(shown.get(i).id);
+          return true;
         });
     Updater.check(this, false);
     ContextCorrector.schedule(this);
+    buildTabs();
+    selectTab(0);
     Intent launch = getIntent();
     if (launch != null) {
       String partner = launch.getStringExtra("partner");
@@ -547,6 +1596,20 @@ public final class InboxActivity extends ChatBase {
       page.postDelayed(() -> showTutorial(false), 600);
     } else {
       page.postDelayed(this::maybeOnboarding, 650);
+    }
+    // 위젯 원탭 녹음·알림 탭으로 들어오면 녹음 탭을 열고, 원탭이면 바로 녹음을 시작한다.
+    if (launch != null
+        && (launch.getBooleanExtra("autoRecord", false)
+            || launch.getBooleanExtra("openRecordTab", false))) {
+      final boolean auto = launch.getBooleanExtra("autoRecord", false);
+      launch.removeExtra("autoRecord");
+      launch.removeExtra("openRecordTab");
+      page.postDelayed(
+          () -> {
+            selectTab(1);
+            if (auto) startRecordingFlow();
+          },
+          400);
     }
   }
 
@@ -710,6 +1773,10 @@ public final class InboxActivity extends ChatBase {
     }
     try {
       SummaryBackfill.schedule(vault);
+    } catch (Exception ignored) {
+    }
+    try {
+      FastLoad.schedule(vault);
     } catch (Exception ignored) {
     }
     try {
@@ -975,6 +2042,14 @@ public final class InboxActivity extends ChatBase {
   @Override
   public void onBackPressed() {
     if (pendingBatteryGate) return;
+    if (tab == 0 && callSelecting) {
+      exitCallSelection();
+      return;
+    }
+    if (tab == 1 && recSelecting) {
+      exitRecSelection();
+      return;
+    }
     if (tutorialShowing && tutorialRef != null) {
       // 뒤로 가기 = 건너뛰기 (실제 목록으로 복귀).
       tutorialRef.finish();
@@ -992,6 +2067,17 @@ public final class InboxActivity extends ChatBase {
     if (partner != null && !partner.isEmpty()) filterByPartner(partner);
     if (intent.getBooleanExtra("tutorial", false)) {
       page.postDelayed(() -> showTutorial(false), 500);
+    }
+    boolean auto = intent.getBooleanExtra("autoRecord", false);
+    if (auto || intent.getBooleanExtra("openRecordTab", false)) {
+      intent.removeExtra("autoRecord");
+      intent.removeExtra("openRecordTab");
+      page.postDelayed(
+          () -> {
+            selectTab(1);
+            if (auto) startRecordingFlow();
+          },
+          300);
     }
   }
 
@@ -1051,7 +2137,8 @@ public final class InboxActivity extends ChatBase {
             .putExtra("title", e.title)
             .putExtra("date", e.date)
             .putExtra("size", e.size)
-            .putExtra("owner", owner);
+            .putExtra("owner", owner)
+            .putExtra("version", e.version);
     if (seekMs >= 0) i.putExtra("seekMs", seekMs);
     startActivityForResult(i, 10);
   }
@@ -1071,6 +2158,9 @@ public final class InboxActivity extends ChatBase {
   protected void onResume() {
     super.onResume();
     screenActive = true;
+    Recorder.addListener(recListener);
+    recListenerOn = true;
+    Recorder.syncChunkPreference(this);
     AppTheme.Palette fresh = AppTheme.load(getSharedPreferences("vault", 0));
     if (theme == null || !fresh.key.equals(theme.key)) {
       theme = fresh;
@@ -1100,6 +2190,12 @@ public final class InboxActivity extends ChatBase {
     }
     Updater.checkOnResume(this);
     KeyOverlay.offerClipboardKey(this);
+    refreshRecordingState();
+    if (tab == 1) refreshRecordings();
+    if (pendingAllFiles) {
+      pendingAllFiles = false;
+      if (pendingRecordStart) page.postDelayed(this::onAllFilesReturn, 450);
+    }
     if (vault != null) worker.execute(() -> {
       String e = isLocalOnly() ? "" : AiKeys.searchEngine(vault);
       aiEngine = e == null ? "" : e;
@@ -1124,6 +2220,11 @@ public final class InboxActivity extends ChatBase {
 
   protected void onStop() {
     screenActive = false;
+    if (recListenerOn) {
+      Recorder.removeListener(recListener);
+      recListenerOn = false;
+    }
+    recTicker.removeCallbacksAndMessages(null);
     if (prefetchJob != null && !pendingAiOnboarding) prefetchJob.cancel(true);
     if (loaded && !owner.isEmpty()) {
       final String who = owner;
@@ -1135,6 +2236,40 @@ public final class InboxActivity extends ChatBase {
 
   protected void onActivityResult(int code, int result, Intent data) {
     super.onActivityResult(code, result, data);
+    if (code == REQ_IMPORT_FILES) {
+      if (result != RESULT_OK || data == null) return;
+      List<Uri> uris = new ArrayList<>();
+      try {
+        ClipData clip = data.getClipData();
+        if (clip != null) {
+          for (int i = 0; i < clip.getItemCount(); i++) {
+            Uri u = clip.getItemAt(i).getUri();
+            if (u != null) uris.add(u);
+          }
+        } else if (data.getData() != null) {
+          uris.add(data.getData());
+        }
+      } catch (Exception ignored) {
+      }
+      if (uris.isEmpty()) return;
+      importPickedUris(uris);
+      return;
+    }
+    if (code == REQ_ALLFILES) {
+      pendingAllFiles = false;
+      onAllFilesReturn();
+      return;
+    }
+    if (code == ROOM_REC) {
+      refreshRecordings();
+      refreshRecordingState();
+      return;
+    }
+    if (code == LIVE_REC) {
+      refreshRecordingState();
+      refreshRecordings();
+      return;
+    }
     if (code == BATTERY) {
       onBatteryGateReturn();
       return;
@@ -1154,6 +2289,7 @@ public final class InboxActivity extends ChatBase {
         Backup.schedule(vault);
         Backlog.schedule(vault);
         SummaryBackfill.schedule(vault);
+        FastLoad.schedule(vault);
         ContextCorrector.schedule(this);
         if (LocalModeLocks.shouldClearLocalMode(vault.owner()))
           toast("Google Drive를 연결했어요 · 잠긴 기능이 모두 열렸어요");
@@ -1341,6 +2477,16 @@ public final class InboxActivity extends ChatBase {
     if (rows != null) rows.notifyDataSetChanged();
     // 이미 떠 있는 AI 검색 카드도 새 테마 색으로 다시 그린다.
     if (aiPanel != null && !aiCards.isEmpty()) renderAi(aiCards);
+    styleTabs();
+    if (recContainer != null) recContainer.setBackgroundColor(theme.bg);
+    if (recBannerText != null) recBannerText.setTextColor(theme.ink);
+    if (recStatus != null) recStatus.setTextColor(theme.sub);
+    if (recList != null) recList.setBackgroundColor(theme.bg);
+    if (recFab != null) recFab.setBackground(shape(YELLOW, 28));
+    styleRecPill(recSharePill, false);
+    styleRecPill(recDeletePill, true);
+    styleRecPill(callDeletePill, true);
+    if (recRows != null) recRows.notifyDataSetChanged();
   }
 
   void load() {
@@ -1350,9 +2496,15 @@ public final class InboxActivity extends ChatBase {
     owner = vault.owner();
     all.clear();
     shown.clear();
+    if (callSelecting || !callSelectedIds.isEmpty()) {
+      callSelecting = false;
+      callSelectedIds.clear();
+      updateCallSelectionUi();
+    }
     rows.notifyDataSetChanged();
     pendingListUpdate = false;
     if (searchJob != null) searchJob.cancel(true);
+    if (prefetchJob != null) prefetchJob.cancel(true);
     bodyLoading = false;
     if (drive != null) drive.http.dispatcher().cancelAll();
     drive = null;
@@ -1404,7 +2556,11 @@ public final class InboxActivity extends ChatBase {
   }
 
   List<Entry> monthEntries(
-      Drive d, JSONObject m, Map<String, InboxCache.Item> cachedById, Map<String, PendingEdits.Item> pendingById)
+      Drive d,
+      JSONObject m,
+      Map<String, InboxCache.Item> cachedById,
+      Map<String, PendingEdits.Item> pendingById,
+      Set<String> recordedNames)
       throws Exception {
     Map<String, List<String>> byName = new HashMap<>();
     Map<String, JSONObject> audio = new HashMap<>();
@@ -1428,6 +2584,8 @@ public final class InboxActivity extends ChatBase {
               byName.get(Transcript.stem(t.getString("name"))),
               props == null ? "" : props.optString("audioId"));
       Entry entry = new Entry(t, audio.get(id));
+      // 정리 전에 통화녹음으로 잘못 백업된 현장 녹음(recordings.json 색인의 파일 이름과 같음)은 통화 탭에서 숨긴다.
+      if (Recordings.isRecordedEntry(entry.name, recordedNames)) continue;
       InboxCache.Item old = cachedById.get(entry.id);
       // Same modifiedTime as when the summary was saved: reuse it and skip the .txt download.
       if (old != null && InboxCache.reuseSummary(old, entry.version, entry.modified)) {
@@ -1460,6 +2618,7 @@ public final class InboxActivity extends ChatBase {
       }
       final Drive connection = d;
       final Map<String, PendingEdits.Item> pendingById = PendingQueue.map(this);
+      final Set<String> recordedNames = Recordings.recordedNames(this);
       // Make the connection available for previews and body search even while the skeleton
       // stays up and no month has published a list yet.
       ui(
@@ -1481,7 +2640,7 @@ public final class InboxActivity extends ChatBase {
       for (int i = 0; i < total; i++) {
         if (ticket != epoch) return;
         JSONObject m = months.get(i);
-        List<Entry> chunk = monthEntries(connection, m, cachedById, pendingById);
+        List<Entry> chunk = monthEntries(connection, m, cachedById, pendingById, recordedNames);
         if (ticket != epoch) return;
         fetched.addAll(chunk);
         if (!chunk.isEmpty()) hasNew = true;
@@ -1497,6 +2656,8 @@ public final class InboxActivity extends ChatBase {
           List<Entry> copy = new ArrayList<>(fetched);
           publish(ticket, connection, copy, done, i + 1, total);
           writeCache(who, copy);
+          // 목록이 갱신되면 빠른 로딩이 새 전사만 조용히 미리 받도록 한 번 확인한다.
+          if (done) FastLoad.kick(vault);
           published = true;
           hasNew = false;
           monthsSincePublish = 0;
@@ -1963,10 +3124,11 @@ public final class InboxActivity extends ChatBase {
     if (prefetchJob != null) prefetchJob.cancel(true);
     final Drive d = drive;
     if (d == null || !loaded || owner.isEmpty() || !canPrefetch()) return;
+    // all 목록은 UI 스레드만 건드리므로 스냅샷도 제출 전에 UI 스레드에서 만든다.
+    final List<Entry> snapshot = new ArrayList<>(all);
     prefetchJob =
         prefetchPool.submit(
             () -> {
-              List<Entry> snapshot = new ArrayList<>(all);
               int done = 0;
               for (Entry e : snapshot) {
                 if (ticket != epoch || Thread.currentThread().isInterrupted() || !screenActive)
@@ -2036,6 +3198,11 @@ public final class InboxActivity extends ChatBase {
     timer.removeCallbacksAndMessages(null);
     saver.removeCallbacksAndMessages(null);
     aiTimer.removeCallbacksAndMessages(null);
+    recTicker.removeCallbacksAndMessages(null);
+    if (recListenerOn) {
+      Recorder.removeListener(recListener);
+      recListenerOn = false;
+    }
     stopPulse();
     if (searchJob != null) searchJob.cancel(true);
     if (prefetchJob != null) prefetchJob.cancel(true);

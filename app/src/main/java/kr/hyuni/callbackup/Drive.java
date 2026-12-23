@@ -170,6 +170,20 @@ final class Drive {
     return "'" + s.replace("\\", "\\\\").replace("'", "\\'") + "'";
   }
 
+  // 영구 삭제하지 않고 Drive 휴지통으로 옮긴다(실수해도 Drive 휴지통에서 복구 가능).
+  // 성공하면 응답에서 id·trashed=true 를 확인했을 때만 true.
+  boolean trash(String id) throws Exception {
+    if (id == null || id.isEmpty()) return true;
+    JSONObject body = new JSONObject().put("trashed", true);
+    JSONObject r =
+        new JSONObject(
+            call(
+                new Request.Builder()
+                    .url(BASE + "/" + id + "?fields=id,trashed")
+                    .patch(RequestBody.create(JSON, body.toString()))));
+    return id.equals(r.optString("id")) && r.optBoolean("trashed", false);
+  }
+
   List<JSONObject> list(String parent, String filter) throws Exception {
     List<JSONObject> files = new ArrayList<>();
     String next = "";

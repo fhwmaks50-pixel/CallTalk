@@ -54,6 +54,28 @@ public final class MainActivity extends Activity {
           handler.postDelayed(this, 2500);
         }
       };
+  // 설정의 빠른 로딩 상태 줄(2초갱신). 화면이 보일 때만 돌고 onPause/onResume 생명주기에 맞춘다.
+  TextView fastStatus;
+  boolean resumed;
+  final Runnable fastRefresh =
+      new Runnable() {
+        public void run() {
+          handler.removeCallbacks(this);
+          if (!resumed || fastStatus == null || !fastStatus.isAttachedToWindow()) return;
+          fastStatus.setText(FastLoad.status(p));
+          handler.postDelayed(this, 2000);
+        }
+      };
+
+  void startFastRefresh() {
+    handler.removeCallbacks(fastRefresh);
+    if (resumed && fastStatus != null && fastStatus.isAttachedToWindow())
+      handler.postDelayed(fastRefresh, 2000);
+  }
+
+  void stopFastRefresh() {
+    handler.removeCallbacks(fastRefresh);
+  }
 
   int dp(int n) {
     return Math.round(n * getResources().getDisplayMetrics().density);
@@ -223,6 +245,7 @@ public final class MainActivity extends Activity {
     Backup.schedule(v);
     Backlog.schedule(v);
     SummaryBackfill.schedule(v);
+    FastLoad.schedule(v);
   }
 
   protected void onSaveInstanceState(Bundle s) {
@@ -232,18 +255,24 @@ public final class MainActivity extends Activity {
 
   protected void onResume() {
     super.onResume();
+    resumed = true;
     Shimmer.setAllActive(true);
     handler.post(ticker);
+    startFastRefresh();
     KeyOverlay.offerClipboardKey(this);
   }
 
   protected void onPause() {
+    resumed = false;
+    stopFastRefresh();
     handler.removeCallbacks(ticker);
     Shimmer.setAllActive(false);
     super.onPause();
   }
 
   protected void onDestroy() {
+    stopFastRefresh();
+    fastStatus = null;
     io.shutdownNow();
     super.onDestroy();
   }
@@ -281,6 +310,8 @@ public final class MainActivity extends Activity {
     t = AppTheme.load(p);
     applyShellTheme();
     tab = target;
+    stopFastRefresh();
+    fastStatus = null;
     body.removeAllViews();
     nav.removeAllViews();
     page.scrollTo(0, 0);
@@ -488,6 +519,8 @@ public final class MainActivity extends Activity {
         "백업 폴더가 다른 사람과 공유돼 있으면 자동 백업을 멈춰요. 켜면 공유 폴더에도 올려요",
         "allowSharedBackup",
         false);
+    rowDivider(g);
+    fastLoadSection(g);
 
     g = card(t.surface);
     addRow(
@@ -512,6 +545,133 @@ public final class MainActivity extends Activity {
     addRow(g, "문의하기 / 버그 제보", "GitHub 이슈로 남겨 주세요", () -> openUrl(ISSUES_URL));
     rowDivider(g);
     addRow(g, "☕ 개발자 후원하기", "카카오페이로 응원해 주세요", () -> openUrl(SPONSOR_URL));
+  }
+
+  // ───────────────────────── 빠른 로딩 (전사 미리 받기) ─────────────────────────
+  // v1.1: 백그라운드에서 대화 정리본(.txt)을 영구 저장소에 미리 받아 두어,
+  // 인터넷이 없거나 느려도 대화방을 바로 열 수 있게 한다.
+  void fastLoadSection(LinearLayout card) {
+    LinearLayout box = new LinearLayout(this);
+    box.setOrientation(LinearLayout.VERTICAL);
+    box.setBackground(bg(t.surfaceAlt, 16));
+    box.setPadding(dp(14), dp(12), dp(14), dp(12));
+    boolean local = FastLoad.localOnly(v);
+    boolean on = !local && FastLoad.enabled(p);
+
+    LinearLayout head = new LinearLayout(this);
+    head.setOrientation(LinearLayout.HORIZONTAL);
+    head.setGravity(Gravity.CENTER_VERTICAL);
+    TextView name = new TextView(this);
+    name.setText("빠른 로딩 (전사 미리 받기)");
+    name.setTextSize(16);
+    name.setTextColor(t.ink);
+    name.setTypeface(Typeface.DEFAULT_BOLD);
+    head.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
+    if (local) {
+      ImageView lock = new ImageView(this);
+      lock.setImageResource(R.drawable.lock_chain_overlay);
+      lock.setScaleType(ImageView.ScaleType.FIT_CENTER);
+      lock.setContentDescription(LocalModeLocks.CAPTION);
+      lock.setAlpha(0.9f);
+      lock.setClickable(true);
+      lock.setOnClickListener(x -> showUnlockSheet());
+      LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(dp(52), dp(34));
+      llp.leftMargin = dp(6);
+      head.addView(lock, llp);
+    }
+    Switch sw = new Switch(this);
+    sw.setText("사용");
+    sw.setTextSize(13);
+    sw.setTextColor(t.ink);
+    sw.setChecked(on);
+    ThemeUi.tintSwitch(sw, t);
+    if (local) {
+      sw.setEnabled(false);
+      sw.setAlpha(0.75f);
+      sw.setVisibility(View.GONE);
+    }
+    sw.setOnCheckedChangeListener(
+        (b, checked) -> {
+          if (local) {
+            toast(LocalModeLocks.UNLOCK_MESSAGE);
+            rebuild();
+            return;
+          }
+          FastLoad.setEnabled(v, checked);
+          rebuild();
+        });
+    head.addView(sw);
+    box.addView(head);
+
+    TextView desc = new TextView(this);
+    desc.setText(
+        "대화 정리본(.txt)을 미리 받아 두어, 인터넷이 없거나 느려도 대화방을 바로 열어요. 최신 통화부터 조금씩 조용히 받아요.");
+    desc.setTextSize(13);
+    desc.setTextColor(t.sub);
+    desc.setLineSpacing(dp(2), 1f);
+    LinearLayout.LayoutParams dl = new LinearLayout.LayoutParams(-1, -2);
+    dl.topMargin = dp(6);
+    box.addView(desc, dl);
+
+    if (on) {
+      // 켜져 있을 때만 보이는 하위 옵션: Wi-Fi에서만(기본 켜짐).
+      LinearLayout wifiRow = new LinearLayout(this);
+      wifiRow.setOrientation(LinearLayout.HORIZONTAL);
+      wifiRow.setGravity(Gravity.CENTER_VERTICAL);
+      LinearLayout.LayoutParams wl = new LinearLayout.LayoutParams(-1, -2);
+      wl.topMargin = dp(8);
+      LinearLayout wifiTexts = new LinearLayout(this);
+      wifiTexts.setOrientation(LinearLayout.VERTICAL);
+      TextView wifiTitle = new TextView(this);
+      wifiTitle.setText("Wi-Fi에서만");
+      wifiTitle.setTextSize(15);
+      wifiTitle.setTextColor(t.ink);
+      wifiTexts.addView(wifiTitle);
+      TextView wifiDesc = new TextView(this);
+      wifiDesc.setText("끄면 모바일 데이터로도 받아요");
+      wifiDesc.setTextSize(12);
+      wifiDesc.setTextColor(t.sub);
+      wifiTexts.addView(wifiDesc);
+      wifiRow.addView(wifiTexts, new LinearLayout.LayoutParams(0, -2, 1));
+      Switch wifiSw = new Switch(this);
+      wifiSw.setChecked(FastLoad.wifiOnly(p));
+      ThemeUi.tintSwitch(wifiSw, t);
+      wifiSw.setOnCheckedChangeListener((b, checked) -> FastLoad.setWifiOnly(v, checked));
+      wifiRow.addView(wifiSw);
+      box.addView(wifiRow, wl);
+
+      // 현재 캐시 진행 상태(예: 저장됨 120 / 1,035건 · 실행 중).
+      final TextView status = new TextView(this);
+      status.setText(FastLoad.status(p));
+      status.setTextSize(12);
+      status.setTextColor(t.sub);
+      status.setSingleLine(true);
+      status.setTypeface(Typeface.DEFAULT_BOLD);
+      LinearLayout.LayoutParams sl = new LinearLayout.LayoutParams(-1, -2);
+      sl.topMargin = dp(8);
+      box.addView(status, sl);
+      // 갱신 타이머는 액티비티 생명주기(onResume/onPause·onDestroy)에 연결해
+      // 백그라운드에서는 멈추고, 화면이 다시 보일 때 한 번만 다시 돌게 한다.
+      fastStatus = status;
+      box.addOnAttachStateChangeListener(
+          new View.OnAttachStateChangeListener() {
+            public void onViewAttachedToWindow(View x) {
+              if (fastStatus == status) startFastRefresh();
+            }
+
+            public void onViewDetachedFromWindow(View x) {
+              if (fastStatus == status) {
+                fastStatus = null;
+                stopFastRefresh();
+              }
+            }
+          });
+      if (status.isAttachedToWindow()) startFastRefresh();
+    }
+
+    LinearLayout.LayoutParams bl = new LinearLayout.LayoutParams(-1, -2);
+    bl.topMargin = dp(14);
+    card.addView(box, bl);
   }
 
   // 설정의 '전부 읽음': NewBadge 기준 시각을 지금으로 올리고 seen 을 비워 인박스의 모든 New! 를 지운다.
@@ -755,6 +915,7 @@ public final class MainActivity extends Activity {
                         Backup.setEnabled(v, false);
                         Backlog.schedule(v);
                         SummaryBackfill.schedule(v);
+                        FastLoad.schedule(v);
                         PendingSync.cancel(this);
                         p.edit()
                             .remove("geminiAt")
@@ -1392,6 +1553,7 @@ public final class MainActivity extends Activity {
         Backup.schedule(v);
         Backlog.schedule(v);
         SummaryBackfill.schedule(v);
+        FastLoad.schedule(v);
         ContextCorrector.schedule(this);
         if (!v.owner().isEmpty()) toast("Google Drive를 연결했어요 · 잠긴 기능이 모두 열렸어요");
       } catch (ApiException e) {

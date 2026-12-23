@@ -234,6 +234,89 @@ final class Sheet {
     return this;
   }
 
+  // Flat row with an inline pill action: the row itself still dismisses the sheet and runs
+  // rowAction, while the pill (e.g. ▶ 00:07 듣기) runs action WITHOUT closing the sheet.
+  Sheet rowWithAction(
+      String label,
+      String desc,
+      String badge,
+      int badgeColor,
+      String actionText,
+      Runnable action,
+      Runnable rowAction) {
+    LinearLayout item = new LinearLayout(activity);
+    item.setOrientation(LinearLayout.VERTICAL);
+    item.setPadding(dp(2), dp(15), dp(2), dp(15));
+    item.setClickable(true);
+
+    LinearLayout top = new LinearLayout(activity);
+    top.setOrientation(LinearLayout.HORIZONTAL);
+    top.setGravity(Gravity.CENTER_VERTICAL);
+    TextView name = new TextView(activity);
+    name.setText(label == null ? "" : label);
+    name.setTextSize(16);
+    name.setTextColor(pal.ink);
+    name.setTypeface(Typeface.DEFAULT_BOLD);
+    top.addView(name);
+    if (badge != null && !badge.isEmpty()) {
+      TextView b = pill(activity, badge, badgeColor == 0 ? PILL_GRAY : badgeColor, pal.ink);
+      LinearLayout.LayoutParams bl = new LinearLayout.LayoutParams(-2, -2);
+      bl.leftMargin = dp(8);
+      top.addView(b, bl);
+    }
+    View gap = new View(activity);
+    top.addView(gap, new LinearLayout.LayoutParams(0, 1, 1));
+    TextView arrow = new TextView(activity);
+    arrow.setText("›");
+    arrow.setTextSize(20);
+    arrow.setTextColor(pal.chevron);
+    top.addView(arrow);
+    item.addView(top);
+
+    boolean hasAction = actionText != null && !actionText.isEmpty() && action != null;
+    if ((desc != null && !desc.isEmpty()) || hasAction) {
+      LinearLayout line = new LinearLayout(activity);
+      line.setOrientation(LinearLayout.HORIZONTAL);
+      line.setGravity(Gravity.CENTER_VERTICAL);
+      if (desc != null && !desc.isEmpty()) {
+        TextView d = new TextView(activity);
+        d.setText(desc);
+        d.setTextSize(13);
+        d.setTextColor(pal.sub);
+        d.setLineSpacing(dp(2), 1f);
+        line.addView(d, new LinearLayout.LayoutParams(0, -2, 1));
+      }
+      if (hasAction) {
+        TextView act = new TextView(activity);
+        act.setText(actionText);
+        act.setTextSize(13);
+        act.setTypeface(Typeface.DEFAULT_BOLD);
+        act.setTextColor(pal.ink);
+        act.setSingleLine(true);
+        act.setGravity(Gravity.CENTER);
+        act.setPadding(dp(12), dp(7), dp(12), dp(7));
+        act.setBackground(round(pal.pillMint, 18, false));
+        act.setClickable(true);
+        act.setOnClickListener(v -> action.run());
+        LinearLayout.LayoutParams al = new LinearLayout.LayoutParams(-2, -2);
+        al.leftMargin = dp(10);
+        line.addView(act, al);
+      }
+      LinearLayout.LayoutParams dl = new LinearLayout.LayoutParams(-1, -2);
+      dl.topMargin = dp(4);
+      item.addView(line, dl);
+    }
+    column.addView(item, new LinearLayout.LayoutParams(-1, -2));
+    item.setOnClickListener(
+        v -> {
+          dismiss();
+          if (rowAction != null) rowAction.run();
+        });
+    divider();
+    capHeight();
+    return this;
+  }
+
   // Theme picker row: color-dot preview + theme name + optional 사용 중 badge.
   Sheet themeRow(AppTheme.Palette choice, boolean checked, Runnable action) {
     LinearLayout item = new LinearLayout(activity);

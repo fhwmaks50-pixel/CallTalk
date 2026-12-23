@@ -77,6 +77,27 @@ final class PendingQueue {
     return out;
   }
 
+  // 통화 삭제 시 그 통화의 대기 편집을 지운다(지운 항목이 있으면 true).
+  static synchronized boolean remove(Context c, String owner, String id) {
+    if (c == null || id == null || id.isEmpty()) return false;
+    try {
+      File f = file(c, owner);
+      List<PendingEdits.Item> items = PendingEdits.load(f);
+      List<PendingEdits.Item> kept = new ArrayList<>();
+      boolean removed = false;
+      for (PendingEdits.Item item : items) {
+        if (id.equals(item.id)) {
+          removed = true;
+          continue;
+        }
+        kept.add(item);
+      }
+      return removed && PendingEdits.save(f, kept);
+    } catch (Exception e) {
+      return false;
+    }
+  }
+
   static synchronized List<PendingEdits.Item> load(Context c) {
     return PendingEdits.load(file(c));
   }

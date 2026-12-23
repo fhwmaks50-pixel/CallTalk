@@ -1,1 +1,6 @@
-<paths><cache-path name="install" path="updates/"/></paths>
+<paths>
+    <cache-path name="install" path="updates/"/>
+    <cache-path name="share_cache" path="share/"/>
+    <external-path name="recordings" path="Recordings"/>
+    <external-files-path name="ext_recordings" path="Recordings"/>
+</paths>

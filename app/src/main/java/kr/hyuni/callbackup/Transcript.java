@@ -246,6 +246,26 @@ final class Transcript {
     return null;
   }
 
+  // 3인 이상 대화에서 Deepgram 화자 분리가 만든 확장 라벨('화자 1', '화자 2' …).
+  static boolean isGroupSpeaker(String who) {
+    return who != null && who.trim().matches("화자 ?\\d+");
+  }
+
+  // 전사문에 나오는 화자 라벨을 처음 나온 순서대로(빈 라벨 제외).
+  static List<String> speakerLabels(Transcript t) {
+    List<String> out = new ArrayList<>();
+    if (t == null) return out;
+    for (Line l : t.lines) {
+      String w = l.who == null ? "" : l.who.trim();
+      if (!w.isEmpty() && !out.contains(w)) out.add(w);
+    }
+    return out;
+  }
+
+  static int speakerCount(Transcript t) {
+    return speakerLabels(t).size();
+  }
+
   // Swaps every 나 <-> 상대 speaker label in the dialogue region; the header block, timestamps,
   // message bodies and line endings stay byte-for-byte identical.
   static String swapSpeakers(String raw) {
@@ -349,6 +369,36 @@ final class Transcript {
       sb.append(l.body);
     }
     return sb.toString();
+  }
+
+  // 재전사 결과의 시각 환각 필터: 실제 녹음 길이 + 여유(graceMs)보다 뒤에 찍힌 줄은 가짜로 보고 지운다.
+  // 지운 줄들을 뺀 전사문을 돌려주며, 대사 줄이 있었는데 모두 지워졌으면 빈 문자열(= 저장하지 않을 결과)로 돌려준다.
+  static final long HALLUCINATION_GRACE_MS = 2000L;
+
+  static String dropHallucinated(String raw, long durationMs, long graceMs) {
+    if (raw == null) return "";
+    if (durationMs <= 0) return raw;
+    long limit = durationMs + Math.max(0L, graceMs);
+    Transcript t = new Transcript(raw);
+    int header = t.headerEnd;
+    String eol = raw.contains("\r\n") ? "\r\n" : "\n";
+    StringBuilder body = new StringBuilder();
+    int kept = 0;
+    for (Line l : t.lines) {
+      if (l.ms > limit) continue;
+      if (kept > 0) body.append(eol);
+      body.append(raw, l.from, l.to);
+      kept++;
+    }
+    if (!t.lines.isEmpty() && kept == 0) return "";
+    if (header < 0) return body.toString();
+    String head = raw.substring(0, header);
+    if (kept == 0) return "";
+    return head + eol + body;
+  }
+
+  static String dropHallucinated(String raw, long durationMs) {
+    return dropHallucinated(raw, durationMs, HALLUCINATION_GRACE_MS);
   }
 
   static List<Integer> offsets(String text, String term) {

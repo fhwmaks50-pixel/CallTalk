@@ -14,18 +14,39 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
+    <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+    <uses-permission android:name="android.permission.WAKE_LOCK"/>
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"/>
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
     <application android:label="녹음업톡" android:allowBackup="false" android:requestLegacyExternalStorage="true"
         android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher_round" android:usesCleartextTraffic="false" android:theme="@android:style/Theme.Material.Light.NoActionBar">
         <service android:name="androidx.work.impl.foreground.SystemForegroundService" android:stopWithTask="false" android:foregroundServiceType="dataSync" tools:node="merge"/>
+        <service android:name=".Recorder" android:exported="false" android:foregroundServiceType="microphone"/>
         <receiver android:name=".PauseReceiver" android:exported="false"/>
+        <receiver android:name=".WidgetStopReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="kr.hyuni.callbackup.action.WIDGET_STOP"/>
+            </intent-filter>
+        </receiver>
+        <receiver android:name=".WidgetStartReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="kr.hyuni.callbackup.action.WIDGET_START"/>
+            </intent-filter>
+        </receiver>
+        <receiver android:name=".RecorderWidgetProvider" android:exported="true" android:label="탭해서 녹음">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE"/>
+            </intent-filter>
+            <meta-data android:name="android.appwidget.provider" android:resource="@xml/recorder_widget_info"/>
+        </receiver>
         <provider android:name="androidx.core.content.FileProvider" android:authorities="${applicationId}.updates" android:exported="false" android:grantUriPermissions="true">
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/updates"/>
         </provider>
         <activity android:name=".MainActivity" android:exported="false" android:windowSoftInputMode="adjustResize"/>
         <activity android:name=".RoomActivity" android:exported="false" android:windowSoftInputMode="adjustResize"/>
+        <activity android:name=".RecordingActivity" android:exported="false" android:launchMode="singleTop" android:windowSoftInputMode="adjustResize"/>
         <activity android:name=".InboxActivity" android:exported="true" android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>

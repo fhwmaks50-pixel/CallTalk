@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.drawable.GradientDrawable;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
@@ -27,12 +28,26 @@ final class SwipeCallRow extends FrameLayout {
   final float density;
   final int slop;
   final int reveal;
+  final int longPressTimeout;
   View content;
   View behind;
   boolean enabled = true;
   OnSwipeCall callback;
   float downX, downY;
   boolean swiping;
+  boolean longFired;
+  // 꾹 누르기: 밀지 않고 길게 누르면 performLongClick()으로 다중 선택 등을 연다.
+  final Runnable longPress =
+      new Runnable() {
+        public void run() {
+          if (longFired) return;
+          longFired = true;
+          swiping = false;
+          cancelSnap();
+          performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+          performLongClick();
+        }
+      };
 
   SwipeCallRow(Context c, int pageBg) {
     super(c);
@@ -40,6 +55,7 @@ final class SwipeCallRow extends FrameLayout {
     density = c.getResources().getDisplayMetrics().density;
     slop = ViewConfiguration.get(c).getScaledTouchSlop();
     reveal = Math.round(88 * density);
+    longPressTimeout = ViewConfiguration.getLongPressTimeout();
     setBackgroundColor(pageBg);
 
     behind = new FrameLayout(c);
@@ -136,10 +152,15 @@ final class SwipeCallRow extends FrameLayout {
         downX = ev.getX();
         downY = ev.getY();
         swiping = false;
+        longFired = false;
+        removeCallbacks(longPress);
+        if (isLongClickable()) postDelayed(longPress, longPressTimeout);
         cancelSnap();
         return true;
       case MotionEvent.ACTION_MOVE:
         float dx = ev.getX() - downX, dy = ev.getY() - downY;
+        if (!swiping && (Math.abs(dx) > slop || Math.abs(dy) > slop))
+          removeCallbacks(longPress);
         if (!swiping && passesSwipeStart(dx, dy, slop)) {
           swiping = true;
           ViewParent parent = getParent();
@@ -151,6 +172,11 @@ final class SwipeCallRow extends FrameLayout {
         }
         return true;
       case MotionEvent.ACTION_UP:
+        removeCallbacks(longPress);
+        if (longFired) {
+          longFired = false;
+          return true;
+        }
         boolean wasSwiping = swiping;
         swiping = false;
         float released = content.getTranslationX();
@@ -164,7 +190,9 @@ final class SwipeCallRow extends FrameLayout {
         }
         return true;
       case MotionEvent.ACTION_CANCEL:
+        removeCallbacks(longPress);
         swiping = false;
+        longFired = false;
         snapBack();
         return true;
       default:
