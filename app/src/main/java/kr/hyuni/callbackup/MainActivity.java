@@ -39,6 +39,8 @@ public final class MainActivity extends Activity {
   volatile boolean scanning;
   int tab;
   String sub = "";
+  // v1.0.1: 인터랙티브 튜토리얼 9/9(AI 방식 선택 & API 설정)로 열린 화면인지.
+  boolean aiGuide;
   final ExecutorService io = Executors.newFixedThreadPool(2);
   Future<?> searchJob;
   final Handler handler = new Handler(Looper.getMainLooper());
@@ -168,6 +170,7 @@ public final class MainActivity extends Activity {
     v = new Vault(this);
     p = v.p;
     t = AppTheme.load(p);
+    aiGuide = getIntent() != null && getIntent().getBooleanExtra("aiGuide", false);
     if (!p.contains("archiveStart"))
       p.edit().putLong("archiveStart", System.currentTimeMillis()).commit();
     mainRoot = stack(null, 0);
@@ -183,7 +186,11 @@ public final class MainActivity extends Activity {
     headerBar = stack(mainRoot, 18);
     headerTitle =
         text(headerBar, "‹   설정   /   녹음업톡 " + BuildConfig.VERSION_NAME, 21, t.ink, true);
-    headerTitle.setOnClickListener(x -> finish());
+    headerTitle.setOnClickListener(
+        x -> {
+          if (aiGuide) finishAiGuide();
+          else finish();
+        });
     nav = stack(headerBar, 0);
     nav.setOrientation(LinearLayout.HORIZONTAL);
     page = new ScrollView(this);
@@ -194,6 +201,10 @@ public final class MainActivity extends Activity {
     setContentView(mainRoot);
     applyShellTheme();
     tab = state == null ? 0 : state.getInt("tab", 0);
+    if (aiGuide) {
+      tab = 2;
+      sub = "ai";
+    }
     renderPage(tab, 0);
     if (Build.VERSION.SDK_INT >= 33
         && !p.getBoolean("noticeAsked", false)
@@ -231,6 +242,10 @@ public final class MainActivity extends Activity {
   }
 
   public void onBackPressed() {
+    if (aiGuide) {
+      finishAiGuide();
+      return;
+    }
     if (!sub.isEmpty()) {
       sub = "";
       renderPage(2, 0);
@@ -254,13 +269,17 @@ public final class MainActivity extends Activity {
     if (searchJob != null) searchJob.cancel(true);
     t = AppTheme.load(p);
     applyShellTheme();
+    if (aiGuide) {
+      target = 2;
+      sub = "ai";
+    }
     tab = target;
     body.removeAllViews();
     nav.removeAllViews();
     page.scrollTo(0, 0);
     String[] titles = {"백업 현황", "", "환경 설정"};
     for (int i = 0; i < 3; i++) {
-      if (i == 1) continue;
+      if (i == 1 || aiGuide) continue;
       int n = i;
       Button b = btn(nav, titles[i], false, () -> show(n));
       b.setLayoutParams(new LinearLayout.LayoutParams(0, dp(48), 1));
@@ -268,6 +287,13 @@ public final class MainActivity extends Activity {
         b.setTextColor(t.navActiveText);
         b.setBackground(bg(t.navActiveBg, 15));
       }
+    }
+    if (aiGuide) {
+      headerTitle.setTextSize(18);
+      headerTitle.setText("‹   9 / 9   AI 방식 선택 & API 설정");
+    } else {
+      headerTitle.setTextSize(21);
+      headerTitle.setText("‹   설정   /   녹음업톡 " + BuildConfig.VERSION_NAME);
     }
     if (!sub.isEmpty()) aiPage();
     else if (tab == 0) home();
@@ -1157,6 +1183,10 @@ public final class MainActivity extends Activity {
   }
 
   void aiPage() {
+    if (aiGuide) {
+      aiGuidePage();
+      return;
+    }
     LinearLayout head = card(t.surface);
     head.setPadding(dp(18), dp(12), dp(18), dp(12));
     TextView back = text(head, "‹  환경 설정", 15, t.sub, true);
@@ -1167,6 +1197,108 @@ public final class MainActivity extends Activity {
         });
     LinearLayout l = card(t.surface);
     AiSettingsPanel.build(this, l);
+  }
+
+  // v1.0.1 튜토리얼 9/9: AI 방식 선택 & API 설정. 위에 방식별 장단점 요약 카드를 보여 주고
+  // 아래에 실제 AiSettingsPanel(키 입력·순위·맥락 교정·온디바이스 모델)을 그대로 이어 붙인다.
+  void aiGuidePage() {
+    LinearLayout intro = card(t.surface);
+    LinearLayout head = new LinearLayout(this);
+    head.setOrientation(LinearLayout.HORIZONTAL);
+    head.setGravity(Gravity.CENTER_VERTICAL);
+    TextView step = new TextView(this);
+    step.setText("9 / 9");
+    step.setTextSize(13);
+    step.setTextColor(t.sub);
+    step.setTypeface(Typeface.DEFAULT_BOLD);
+    head.addView(step);
+    View gap = new View(this);
+    head.addView(gap, new LinearLayout.LayoutParams(0, 1, 1));
+    TextView skip = new TextView(this);
+    skip.setText("건너뛰기");
+    skip.setTextSize(14);
+    skip.setTextColor(t.sub);
+    skip.setPadding(dp(10), dp(6), dp(2), dp(6));
+    skip.setOnClickListener(x -> finishAiGuide());
+    head.addView(skip);
+    intro.addView(head);
+
+    text(intro, AiGuide.TITLE, 20, t.ink, true);
+    text(intro, AiGuide.INTRO, 14, t.sub, false);
+    for (AiGuide.Card c : AiGuide.cards(LocalModel.engineReady(), LocalModel.exists(this)))
+      intro.addView(aiGuideCard(c));
+    text(intro, AiGuide.PANEL_HINT, 12, t.sub, false);
+
+    LinearLayout l = card(t.surface);
+    AiSettingsPanel.build(this, l);
+
+    LinearLayout foot = card(t.surface);
+    btn(foot, "완료 · 최신 목록 보기", true, this::finishAiGuide);
+    text(foot, "나중에 환경 설정 → AI 대화 정리 설정에서 언제든 바꿀 수 있어요.", 12, t.sub, false);
+  }
+
+  View aiGuideCard(AiGuide.Card c) {
+    LinearLayout box = new LinearLayout(this);
+    box.setOrientation(LinearLayout.VERTICAL);
+    box.setBackground(bg(t.surfaceAlt, 16));
+    box.setPadding(dp(14), dp(12), dp(14), dp(12));
+    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+    lp.topMargin = dp(10);
+    box.setLayoutParams(lp);
+
+    LinearLayout head = new LinearLayout(this);
+    head.setOrientation(LinearLayout.HORIZONTAL);
+    head.setGravity(Gravity.CENTER_VERTICAL);
+    TextView name = new TextView(this);
+    name.setText(c.name);
+    name.setTextSize(15);
+    name.setTextColor(t.ink);
+    name.setTypeface(Typeface.DEFAULT_BOLD);
+    head.addView(name);
+    int tone =
+        "유료".equals(c.badge)
+            ? Sheet.PILL_RED
+            : ("무료 체험".equals(c.badge) ? Sheet.YELLOW : Sheet.MINT);
+    TextView badge = Sheet.pill(this, c.badge, tone, t.ink);
+    LinearLayout.LayoutParams bl = new LinearLayout.LayoutParams(-2, -2);
+    bl.leftMargin = dp(6);
+    head.addView(badge, bl);
+    box.addView(head);
+
+    TextView good = new TextView(this);
+    good.setText("장점 · " + c.pros);
+    good.setTextSize(13);
+    good.setTextColor(t.ink);
+    good.setLineSpacing(dp(2), 1f);
+    LinearLayout.LayoutParams gl = new LinearLayout.LayoutParams(-1, -2);
+    gl.topMargin = dp(7);
+    box.addView(good, gl);
+
+    TextView bad = new TextView(this);
+    bad.setText("단점 · " + c.cons);
+    bad.setTextSize(13);
+    bad.setTextColor(t.sub);
+    bad.setLineSpacing(dp(2), 1f);
+    LinearLayout.LayoutParams bd = new LinearLayout.LayoutParams(-1, -2);
+    bd.topMargin = dp(4);
+    box.addView(bad, bd);
+
+    if (c.note != null && !c.note.isEmpty()) {
+      TextView note = new TextView(this);
+      note.setText(c.note);
+      note.setTextSize(12);
+      note.setTextColor(t.sub);
+      note.setLineSpacing(dp(2), 1f);
+      LinearLayout.LayoutParams nl = new LinearLayout.LayoutParams(-1, -2);
+      nl.topMargin = dp(5);
+      box.addView(note, nl);
+    }
+    return box;
+  }
+
+  void finishAiGuide() {
+    if (aiGuide) setResult(RESULT_OK);
+    finish();
   }
 
   String policy() {

@@ -5,6 +5,7 @@ import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.res.ColorStateList;
 import android.os.*;
+import android.provider.Settings;
 import android.speech.RecognizerIntent;
 import android.text.InputType;
 import android.text.TextUtils;
@@ -56,8 +57,16 @@ public final class InboxActivity extends ChatBase {
   static final int SKELETON_ROWS = 9;
   static final int VOICE = 20;
   static final int SIGN_IN = 11;
+  static final int BATTERY = 13;
+  static final int AI_GUIDE = 14;
   static final String PREF_BACKUP_WANTED = "firstBackupWanted";
+  static final String PREF_BATTERY_ASKED = "batteryOptAsked";
   boolean lastLocalPerm;
+  // v1.0.1: 가짜 데모 화면 위 인터랙티브 튜토리얼(1~9) · 첫 실행 배터리 최적화 제외 창.
+  Tutorial tutorialRef;
+  TutorialDemoView demoScreens;
+  View demoOverlay;
+  boolean pendingBatteryGate, pendingAiOnboarding;
 
   static final class Entry {
     String title, id, audio, name, when, version, preview, excerpt, summary;
@@ -561,7 +570,9 @@ public final class InboxActivity extends ChatBase {
   void maybeOnboarding() {
     if (vault == null || isFinishing() || isDestroyed()) return;
     if (vault.p.getBoolean("onboardingDone", false)) return;
-    if (vault.owner().isEmpty()) {
+    if (isLocalOnly()) {
+      finishOnboarding();
+    } else if (vault.owner().isEmpty()) {
       showDriveConnectSheet();
     } else if (!vault.p.contains("policy")) {
       showPolicyPicker();
@@ -573,7 +584,7 @@ public final class InboxActivity extends ChatBase {
   void continueOnboarding() {
     if (vault == null || vault.p.getBoolean("onboardingDone", false)) return;
     if (!vault.owner().isEmpty() && !vault.p.contains("policy")) showPolicyPicker();
-    else if (!vault.owner().isEmpty()) finishOnboarding();
+    else if (!vault.owner().isEmpty() || isLocalOnly()) finishOnboarding();
   }
 
   void showDriveConnectSheet() {
@@ -600,18 +611,18 @@ public final class InboxActivity extends ChatBase {
   }
 
   void chooseLocalOnly() {
+    // onboardingDone 은 9단계 튜토리얼이 완전히 닫힐 때 저장한다.
     vault.p
         .edit()
         .putBoolean(LocalModeLocks.PREF_LOCAL, true)
         .putBoolean(PREF_BACKUP_WANTED, false)
-        .putBoolean("onboardingDone", true)
         .putBoolean("instantAll", false)
         .putInt("policy", 0)
         .apply();
     Backup.setEnabled(vault, false);
-    Backlog.schedule(vault);
-    SummaryBackfill.schedule(vault);
     owner = "";
+    // 로컬 선택 직후에도 목록 로드·워커는 튜토리얼과 무관하게 바로 돌린다.
+    kickBackground();
     load();
     finishOnboarding();
   }
@@ -630,7 +641,7 @@ public final class InboxActivity extends ChatBase {
         () -> {
           vault.p.edit().putBoolean("instantAll", true).apply();
           enableWantedBackup();
-          Backup.schedule(vault);
+          kickBackground();
           finishOnboarding();
         });
     s.row(
@@ -672,7 +683,7 @@ public final class InboxActivity extends ChatBase {
   void choosePolicy(int mode, int days) {
     vault.p.edit().putBoolean("instantAll", false).putInt("policy", mode).putInt("days", days).apply();
     enableWantedBackup();
-    Backup.schedule(vault);
+    kickBackground();
     finishOnboarding();
   }
 
@@ -684,34 +695,265 @@ public final class InboxActivity extends ChatBase {
     Backup.setEnabled(vault, true);
   }
 
-  void finishOnboarding() {
-    page.postDelayed(() -> showTutorial(true), 400);
+  // v1.0.1: 가짜 튜토리얼이 떠 있는 동안에도 목록 로드·동기화·백업·전사·요약 워커를
+  // 절대 멈추거나 미루지 않는다. 정책·로컬 선택 직후와 단계 전환 때마다 다시 보장한다.
+  void kickBackground() {
+    if (vault == null) return;
+    try {
+      Backup.schedule(vault);
+    } catch (Exception ignored) {
+    }
+    try {
+      Backlog.schedule(vault);
+    } catch (Exception ignored) {
+    }
+    try {
+      SummaryBackfill.schedule(vault);
+    } catch (Exception ignored) {
+    }
+    try {
+      ContextCorrector.schedule(this);
+    } catch (Exception ignored) {
+    }
+    if (!loaded) load();
+    else if (!owner.equals(vault.owner())) load();
   }
 
+  void finishOnboarding() {
+    if (vault == null || isFinishing() || isDestroyed()) return;
+    kickBackground();
+    page.postDelayed(this::afterOnboardingBeforeTutorial, 350);
+  }
+
+  // 보관 정책 선택 직후, 튜토리얼 시작 전에 배터리 최적화 제외 창을 한 번 띄운다.
+  void afterOnboardingBeforeTutorial() {
+    if (vault == null || isFinishing() || isDestroyed()) return;
+    if (vault.p.getBoolean("onboardingDone", false)) return;
+    if (tutorialShowing || pendingAiOnboarding || pendingBatteryGate) return;
+    if (!batteryIgnoring() && !vault.p.getBoolean(PREF_BATTERY_ASKED, false)) {
+      askBatteryExemption();
+      return;
+    }
+    showTutorial(true);
+  }
+
+  boolean batteryIgnoring() {
+    try {
+      PowerManager pm = getSystemService(PowerManager.class);
+      return pm == null || pm.isIgnoringBatteryOptimizations(getPackageName());
+    } catch (Exception e) {
+      return true;
+    }
+  }
+
+  void askBatteryExemption() {
+    vault.p.edit().putBoolean(PREF_BATTERY_ASKED, true).apply();
+    pendingBatteryGate = true;
+    Intent request =
+        new Intent(
+            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+            android.net.Uri.parse("package:" + getPackageName()));
+    try {
+      startActivityForResult(request, BATTERY);
+    } catch (Exception e) {
+      // 일부 기기에서 직접 허용 창이 막히면 배터리 최적화 설정 목록으로 안전하게 폴백한다.
+      try {
+        startActivityForResult(
+            new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS), BATTERY);
+      } catch (Exception e2) {
+        onBatteryGateReturn();
+      }
+    }
+  }
+
+  void onBatteryGateReturn() {
+    if (!pendingBatteryGate) return;
+    pendingBatteryGate = false;
+    if (vault == null || isFinishing() || isDestroyed()) return;
+    if (vault.p.getBoolean("onboardingDone", false)) return;
+    if (tutorialShowing || pendingAiOnboarding) return;
+    page.postDelayed(() -> showTutorial(true), 120);
+  }
+
+  // ── v1.0.1 인터랙티브 튜토리얼 1~9 (가짜 목록·가짜 대화방 → 9/9 AI 설정) ──
+
   void showTutorial(boolean onboarding) {
-    if (tutorialShowing || isFinishing() || isDestroyed()) return;
-    List<Tutorial.Step> steps = new ArrayList<>();
-    steps.add(
-        new Tutorial.Step(
-            bar,
-            "상단 바: 찾기와 설정",
-            "돋보기를 누르면 이름이나 대화 내용으로 찾을 수 있어요. 오른쪽 설정(⚙︎)에서 백업 조건과 AI 대화 정리를 바꿔요."));
-    steps.add(
-        new Tutorial.Step(
-            status, "통화 목록", "전체 건수를 누르면 Google Drive에서 최신 목록을 다시 불러와요."));
-    steps.add(
-        new Tutorial.Step(
-            list,
-            "대화방 열기",
-            "통화를 누르면 대화가 말풍선으로 열려요. 말풍선을 누르면 그 시각부터 재생되고, 길게 누르면 수정해요."));
+    if (tutorialShowing || isFinishing() || isDestroyed() || pendingAiOnboarding) return;
+    if (vault != null && onboarding && vault.p.getBoolean("onboardingDone", false)) return;
+    ViewGroup content = findViewById(android.R.id.content);
+    if (content == null) return;
+    // 가짜 화면이 떠 있는 동안에도 실제 목록·백업·전사·요약은 뒤에서 계속 돈다.
+    kickBackground();
+    removeDemo();
+    demoScreens = new TutorialDemoView(this);
+    demoOverlay = demoScreens.root;
+    content.addView(demoOverlay, new FrameLayout.LayoutParams(-1, -1));
+    List<Tutorial.Step> steps = buildTutorialSteps(demoScreens, onboarding);
     tutorialShowing = true;
-    Tutorial.show(
-        this,
-        steps,
-        () -> {
-          tutorialShowing = false;
-          if (onboarding) vault.p.edit().putBoolean("onboardingDone", true).apply();
-        });
+    tutorialRef = Tutorial.show(this, steps, () -> onTutorialClosed(onboarding));
+    if (tutorialRef == null) {
+      tutorialShowing = false;
+      removeDemo();
+    }
+  }
+
+  List<Tutorial.Step> buildTutorialSteps(final TutorialDemoView demo, final boolean onboarding) {
+    List<Tutorial.Step> steps = new ArrayList<>();
+    // 1/9 ~ 4/9: 가짜 통화 목록
+    steps.add(
+        new Tutorial.Step(
+            demo.tools,
+            TutorialDemo.TITLES[0],
+            TutorialDemo.BODIES[0],
+            demo::showList,
+            true,
+            null));
+    steps.add(
+        new Tutorial.Step(
+            demo.status,
+            TutorialDemo.TITLES[1],
+            TutorialDemo.BODIES[1],
+            demo::showList,
+            true,
+            null));
+    steps.add(
+        new Tutorial.Step(
+            demo.aiNameArea,
+            TutorialDemo.TITLES[2],
+            TutorialDemo.BODIES[2],
+            demo::showList,
+            true,
+            null));
+    // 4/9: 구멍(가짜 대화방 1줄)을 직접 탭하거나 다음을 누르면 5/9 가짜 대화방으로 자연스럽게 전환
+    steps.add(
+        new Tutorial.Step(
+            demo.focusRow,
+            TutorialDemo.TITLES[3],
+            TutorialDemo.BODIES[3],
+            demo::showList,
+            false,
+            () -> {
+              if (tutorialRef != null) tutorialRef.goTo(4);
+            }));
+    // 5/9 ~ 8/9: 가짜 대화방
+    steps.add(
+        new Tutorial.Step(
+            demo.bubbleTap,
+            TutorialDemo.TITLES[4],
+            TutorialDemo.BODIES[4],
+            demo::showRoom,
+            true,
+            null));
+    steps.add(
+        new Tutorial.Step(
+            demo.bubbleEdit,
+            TutorialDemo.TITLES[5],
+            TutorialDemo.BODIES[5],
+            demo::showRoom,
+            true,
+            null));
+    steps.add(
+        new Tutorial.Step(
+            demo.roomTools,
+            TutorialDemo.TITLES[6],
+            TutorialDemo.BODIES[6],
+            demo::showRoom,
+            true,
+            null));
+    steps.add(
+        new Tutorial.Step(
+            demo.bottomArea,
+            TutorialDemo.TITLES[7],
+            TutorialDemo.BODIES[7],
+            demo::showRoom,
+            true,
+            null));
+    // 9/9: 중간 확인 시트 없이 곧바로 AI 방식 선택 & API 설정(AiSettingsPanel) 화면으로 넘어간다.
+    steps.add(
+        new Tutorial.Step(
+            null,
+            AiGuide.TITLE,
+            AiGuide.INTRO,
+            () -> openAiGuide(onboarding),
+            false,
+            null));
+    return steps;
+  }
+
+  void dismissTutorialOverlay() {
+    if (tutorialRef != null) {
+      tutorialRef.dismiss();
+      tutorialRef = null;
+    }
+    tutorialShowing = false;
+  }
+
+  void removeDemo() {
+    if (demoOverlay != null && demoOverlay.getParent() instanceof ViewGroup) {
+      try {
+        ((ViewGroup) demoOverlay.getParent()).removeView(demoOverlay);
+      } catch (Exception ignored) {
+      }
+    }
+    demoOverlay = null;
+    demoScreens = null;
+  }
+
+  // 9/9: 실제 AiSettingsPanel(MainActivity 의 aiGuide 화면)을 9/9 안내·장단점 카드와 함께 연다.
+  void openAiGuide(boolean onboarding) {
+    pendingAiOnboarding = onboarding && vault != null && !vault.p.getBoolean("onboardingDone", false);
+    dismissTutorialOverlay();
+    removeDemo();
+    try {
+      startActivityForResult(
+          new Intent(this, MainActivity.class).putExtra("aiGuide", true), AI_GUIDE);
+    } catch (Exception e) {
+      boolean wasOnboarding = pendingAiOnboarding;
+      pendingAiOnboarding = false;
+      if (wasOnboarding && vault != null)
+        vault.p.edit().putBoolean("onboardingDone", true).apply();
+      revealRealList();
+    }
+  }
+
+  // 튜토리얼을 건너뛰거나(완료) 닫았을 때: 이제부터 실제 최신순 목록을 바로 보여 준다.
+  void onTutorialClosed(boolean onboarding) {
+    tutorialShowing = false;
+    tutorialRef = null;
+    removeDemo();
+    if (onboarding && vault != null) vault.p.edit().putBoolean("onboardingDone", true).apply();
+    revealRealList();
+  }
+
+  void onAiGuideClosed(boolean wasOnboarding) {
+    if (wasOnboarding && vault != null) {
+      vault.p.edit().putBoolean("onboardingDone", true).apply();
+      kickBackground();
+    }
+    revealRealList();
+  }
+
+  // 이미 뒤에서 불러와 둔 실제 목록을 그대로 눈앞에 보여 준다(튜토리얼 종료 직후).
+  void revealRealList() {
+    if (vault == null) return;
+    if (!loaded) load();
+    if (!all.isEmpty()) {
+      String q = query.getText().toString().trim();
+      if (q.isEmpty()) showAll();
+      else find(q);
+    }
+    if (rows != null) rows.notifyDataSetChanged();
+  }
+
+  @Override
+  public void onBackPressed() {
+    if (pendingBatteryGate) return;
+    if (tutorialShowing && tutorialRef != null) {
+      // 뒤로 가기 = 건너뛰기 (실제 목록으로 복귀).
+      tutorialRef.finish();
+      return;
+    }
+    super.onBackPressed();
   }
 
   @Override
@@ -811,6 +1053,8 @@ public final class InboxActivity extends ChatBase {
     if (vault != null) {
       refreshNewBadge();
       rows.notifyDataSetChanged();
+      // 배터리 최적화 창에서 돌아왔을 때 onActivityResult 가 오지 않는 기기도 받아 준다.
+      if (pendingBatteryGate) page.postDelayed(this::onBatteryGateReturn, 400);
     }
     if (isLocalOnly()) {
       boolean ok = localPermissionsOk();
@@ -853,7 +1097,7 @@ public final class InboxActivity extends ChatBase {
 
   protected void onStop() {
     screenActive = false;
-    if (prefetchJob != null) prefetchJob.cancel(true);
+    if (prefetchJob != null && !pendingAiOnboarding) prefetchJob.cancel(true);
     if (loaded && !owner.isEmpty()) {
       final String who = owner;
       final List<Entry> snapshot = new ArrayList<>(all);
@@ -864,6 +1108,16 @@ public final class InboxActivity extends ChatBase {
 
   protected void onActivityResult(int code, int result, Intent data) {
     super.onActivityResult(code, result, data);
+    if (code == BATTERY) {
+      onBatteryGateReturn();
+      return;
+    }
+    if (code == AI_GUIDE) {
+      boolean wasOnboarding = pendingAiOnboarding;
+      pendingAiOnboarding = false;
+      onAiGuideClosed(wasOnboarding);
+      return;
+    }
     if (code == SIGN_IN) {
       try {
         GoogleSignIn.getSignedInAccountFromIntent(data).getResult(ApiException.class);
