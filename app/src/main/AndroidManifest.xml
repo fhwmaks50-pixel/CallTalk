@@ -45,7 +45,7 @@
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/updates"/>
         </provider>
         <activity android:name=".MainActivity" android:exported="false" android:windowSoftInputMode="adjustResize"/>
-        <activity android:name=".RoomActivity" android:exported="false" android:windowSoftInputMode="adjustResize"/>
+        <activity android:name=".RoomActivity" android:exported="false" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden" android:windowSoftInputMode="adjustResize"/>
         <activity android:name=".RecordingActivity" android:exported="false" android:launchMode="singleTop" android:windowSoftInputMode="adjustResize"/>
         <activity android:name=".InboxActivity" android:exported="true" android:windowSoftInputMode="adjustResize">
             <intent-filter>

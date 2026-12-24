@@ -63,8 +63,7 @@ public final class RoomActivity extends ChatBase {
   String briefingError = "";
   // 폰에서 불러온 녹음: 빈 방을 열어도 자동 API 전사를 하지 않는다.
   boolean noAutoTranscribe;
-  // 기존 통화녹음 방은 5분 이상 통화에만 듣기 | 브리핑 탭을 보여 준다.
-  static final long BRIEF_MIN_CALL_MS = 300_000L;
+  // v1.2.0: 통화녹음 방도 녹음 길이와 상관없이 듣기 | 브리핑 탭을 보여 준다(RoomTabs).
   TextView transcribeBanner;
   boolean transcribing;
   String transcribingEngine = "";
@@ -528,11 +527,11 @@ public final class RoomActivity extends ChatBase {
     return doc == null ? -1 : doc.lengthMs;
   }
 
-  // 현장 녹음 방(local)은 항상 탭 2개. 기존 통화녹음 방(local == false)은 5분(300초) 이상 통화에만 탭을 보여 주고,
-  // 5분 미만 통화방은 예전 화면 그대로(탭 없음) 둔다.
+  // 현장 녹음 방(local)과 통화녹음 방 모두 듣기 | 브리핑 탭을 보여 준다.
+  // (5분 미만 통화도 브리핑을 만들 수 있다. 전사가 비었을 때의 안내는 renderBriefing의 briefable 가드가 맡는다.)
   void applyRoomTabsVisibility() {
     if (roomTabs == null) return;
-    boolean show = local || lengthNow() >= BRIEF_MIN_CALL_MS;
+    boolean show = RoomTabs.visible(local, lengthNow());
     roomTabs.setVisibility(show ? View.VISIBLE : View.GONE);
     if (!show && roomTab != 0) selectRoomTab(0);
     else if (show) styleRoomTabs();
@@ -1039,7 +1038,7 @@ public final class RoomActivity extends ChatBase {
     if (briefingContent == null) return;
     briefingContent.removeAllViews();
     briefingContent.setBackgroundColor(theme.bg);
-    if (doc == null || doc.lines.isEmpty()) {
+    if (!RoomTabs.briefable(doc == null ? 0 : doc.lines.size())) {
       briefingContent.addView(
           briefingCard(
               "브리핑",
@@ -1423,7 +1422,12 @@ public final class RoomActivity extends ChatBase {
             : Briefing.clean(
                 briefingData.summary == null ? "" : briefingData.summary, 14);
     MindmapView map = new MindmapView(this, theme);
-    map.set(root.isEmpty() ? "브리핑" : root, briefingData.branches);
+    final String mapRoot = root.isEmpty() ? "브리핑" : root;
+    map.set(mapRoot, briefingData.branches);
+    map.setOnFullscreenListener(
+        () ->
+            MindmapFullscreen.show(
+                this, mapRoot, new java.util.ArrayList<>(briefingData.branches)));
     LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(-1, -2);
     mlp.topMargin = dp(4);
     card.addView(map, mlp);
@@ -2960,10 +2964,20 @@ public final class RoomActivity extends ChatBase {
   }
 
   protected void onDestroy() {
+    MindmapFullscreen.dismiss();
     if (autoRetranscribe != null && page != null) page.removeCallbacks(autoRetranscribe);
     handler.removeCallbacksAndMessages(null);
     release();
     super.onDestroy();
+  }
+
+  // 전체화면 마인드맵의 가로 전환 등으로 화면 설정이 바뀌면 Activity 를 다시 만들지 않고
+  // 레이아웃만 다시 잡는다(configChanges). 열려 있는 전체화면 지도는 새 크기에 맞춰 맞춤한다.
+  @Override
+  public void onConfigurationChanged(android.content.res.Configuration newConfig) {
+    super.onConfigurationChanged(newConfig);
+    if (page != null) page.requestLayout();
+    MindmapFullscreen.refitIfShowing();
   }
 
   // Cache only the current range. Authentication and 401 retries go through the Drive client.

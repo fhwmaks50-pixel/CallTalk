@@ -62,15 +62,18 @@ public final class BacklogWorker extends Worker {
         Backlog.enabled(v.p), false, true, stop, stopDay, today, count, cap))
       return Result.success();
 
-    String engine =
-        BacklogPolicy.pickEngine(
+    List<String> engines =
+        BacklogPolicy.readyEngines(
             AiKeys.priority(v.p), AiKeys.enabledSet(v.p), AiKeys.available(v));
-    if (engine.isEmpty() || !AiKeys.ready(v, engine)) return Result.success();
-    String secret = AiKeys.get(v, engine);
-    if (secret.isEmpty()) return Result.success();
-    if (!AiGuard.autoTranscribeAllowed(
-        false, v.online(), engine, AiKeys.on(v.p, engine), AiKeys.has(v, engine)))
-      return Result.success();
+    // v1.2.0: 켜져 있고 키가 있는 원격 전사 엔진만 후보. 1순위가 막히면 다음 순위로 자동 전환한다.
+    List<String> usable = new ArrayList<>();
+    for (String e : engines) {
+      if (!AiKeys.ready(v, e)) continue;
+      if (!AiGuard.autoTranscribeAllowed(
+          false, v.online(), e, AiKeys.on(v.p, e), AiKeys.has(v, e))) continue;
+      if (!AiKeys.get(v, e).isEmpty()) usable.add(e);
+    }
+    if (usable.isEmpty()) return Result.success();
 
     if (!Backlog.LOCK.tryLock()) return Result.success();
     try {
@@ -123,7 +126,7 @@ public final class BacklogWorker extends Worker {
         for (BacklogPolicy.Audio a : BacklogPolicy.newestFirst(fresh)) {
           if (done >= budget || !stillActive()) break;
           if (BacklogPolicy.remaining(Backlog.todayCount(v.p, today), cap) <= 0) break;
-          String outcome = processOne(d, a, engine, secret, today);
+          String outcome = processOne(d, a, usable, today);
           if ("stop".equals(outcome)) return Result.success();
           if ("done".equals(outcome)) {
             done++;
@@ -186,9 +189,12 @@ public final class BacklogWorker extends Worker {
   }
 
   // 항목 하나 처리. "done"(새 정리본 저장) / "skip"(건너뜀) / "stop"(429·401 즉시 중단).
+  // v1.2.0: 전사 엔진을 우선순위대로 시도해 용량 초과(HTTP 413)·전사 실패(incomplete 등)면
+  // 다음 순위 엔진으로 자동 전환한다. 모든 엔진이 실패했을 때만 오류/중단을 기록한다.
   String processOne(
-      Drive d, BacklogPolicy.Audio a, String engine, String secret, String today) {
+      Drive d, BacklogPolicy.Audio a, List<String> engines, String today) {
     File clip = null, wav = null;
+    PendingTranscribe.mark(v, a.id, a.name);
     try {
       if (transcriptExists(d, a.parent, a.name, a.id)) return "skip";
       String ext = Vault.ext(new File(a.name));
@@ -206,9 +212,9 @@ public final class BacklogWorker extends Worker {
       }
 
       File audio = clip;
-      boolean gemini = EngineSettings.GEMINI.equals(engine);
+      boolean hasGemini = engines.contains(EngineSettings.GEMINI);
       if (SpeechEngines.ext(clip).matches("amr|3ga|awb|3gp")
-          || (gemini && !ext.matches("m4a|mp3|mpeg|aac|flac|ogg|webm|wav|aiff|opus"))) {
+          || (hasGemini && !ext.matches("m4a|mp3|mpeg|aac|flac|ogg|webm|wav|aiff|opus"))) {
         wav = new File(c.getCacheDir(), "backlog_" + a.id.hashCode() + ".wav");
         SpeechAudio.decode(clip, wav);
         audio = wav;
@@ -220,49 +226,11 @@ public final class BacklogWorker extends Worker {
         v.log("기존 미정리 정리 건너뜀 · " + a.name + " · 3초 미만");
         return "skip";
       }
-      // 전송 직전 다시 확인: 사용자가 끄거나 엔진을 껐으면 부르지 않는다(AiGuard).
-      if (!stillActive()
-          || !AiKeys.ready(v, engine)
-          || !AiGuard.autoTranscribeAllowed(
-              Backlog.localOnly(v),
-              v.online(),
-              engine,
-              AiKeys.on(v.p, engine),
-              AiKeys.has(v, engine))) return "stop";
-
       String hint =
           VocabDict.hint(v.p.getString(VocabDict.PREF, ""), Transcript.contact(a.name));
-      String text;
-      try {
-        if (gemini) {
-          Gemini gem = new Gemini(d.http, secret, PromptStore.get(c), hint);
-          try {
-            text = gem.transcribe(audio);
-          } finally {
-            rememberGeminiDeletes(gem.failedDeletes);
-          }
-        } else if (EngineSettings.GROQ.equals(engine)) {
-          text = SpeechEngines.transcribeGroq(d.http, secret, audio);
-        } else if (EngineSettings.DEEPGRAM.equals(engine)) {
-          text = SpeechEngines.transcribeDeepgram(d.http, secret, audio);
-        } else {
-          text =
-              SpeechEngines.transcribeOpenai(
-                  d.http, secret, Vault.MODELS[v.p.getInt("model", 0)], audio, hint);
-        }
-      } catch (Exception e) {
-        String kind = BacklogPolicy.stopOnError(String.valueOf(e.getMessage()));
-        if (!kind.isEmpty()) {
-          Backlog.markStop(v, kind, today);
-          v.log(
-              "기존 미정리 정리 중단 · "
-                  + (BacklogPolicy.STOP_429.equals(kind) ? "429 한도" : "인증 오류 · 키 확인"));
-          return "stop";
-        }
-        throw e;
-      }
+      String text = transcribeWithFallback(d, a, audio, engines, hint);
+      if (text == null) return "stop";
       if (!stillActive()) return "stop";
-      if (text == null) throw new IOException("incomplete");
       // 타임스탬프 환각 필터: 실제 길이(+여유)보다 뒤 시각의 가짜 줄만 남으면 저장하지 않고 건너뛴다.
       text = FullRetranscribe.filterTranscript(text, durationMs);
       if (FullRetranscribe.emptyAfterFilter(text)) {
@@ -293,9 +261,86 @@ public final class BacklogWorker extends Worker {
       v.log("기존 미정리 정리 건너뜀 · " + a.name + " · " + SpeechEngines.explain(e));
       return "skip";
     } finally {
+      PendingTranscribe.clear(v, a.id);
       if (clip != null) clip.delete();
       if (wav != null) wav.delete();
     }
+  }
+
+  // 준비된 엔진을 우선순위대로 시도한다. 성공하면 정규화한 전사문을 돌려주고,
+  // 모든 엔진이 429·401로 막히면 중단을 기록하고 null, 그 밖에는 마지막 오류를 던진다.
+  String transcribeWithFallback(
+      Drive d, BacklogPolicy.Audio a, File audio, List<String> engines, String hint)
+      throws Exception {
+    Exception last = null;
+    String stopKind = BacklogPolicy.STOP_NONE;
+    String lastEngine = "";
+    for (int i = 0; i < engines.size(); i++) {
+      String engine = engines.get(i);
+      if (engine == null || engine.isEmpty()) continue;
+      if (!stillActive()) return null;
+      if (!AiKeys.ready(v, engine)) continue;
+      String secret = AiKeys.get(v, engine);
+      if (secret.isEmpty()) continue;
+      // 전송 직전 다시 확인: 사용자가 끄거나 엔진을 껐으면 부르지 않는다(AiGuard).
+      if (!AiGuard.autoTranscribeAllowed(
+          Backlog.localOnly(v),
+          v.online(),
+          engine,
+          AiKeys.on(v.p, engine),
+          AiKeys.has(v, engine))) continue;
+      if (!lastEngine.isEmpty()) {
+        v.log(
+            EngineSettings.name(lastEngine)
+                + " 실패 → "
+                + EngineSettings.name(engine)
+                + " 자동 전환 · "
+                + a.name);
+      }
+      try {
+        String text;
+        if (EngineSettings.GEMINI.equals(engine)) {
+          Gemini gem = new Gemini(d.http, secret, PromptStore.get(c), hint);
+          try {
+            text = gem.transcribe(audio);
+          } finally {
+            rememberGeminiDeletes(gem.failedDeletes);
+          }
+        } else if (EngineSettings.GROQ.equals(engine)) {
+          text = SpeechEngines.transcribeGroq(d.http, secret, audio);
+        } else if (EngineSettings.DEEPGRAM.equals(engine)) {
+          text = SpeechEngines.transcribeDeepgram(d.http, secret, audio);
+        } else {
+          text =
+              SpeechEngines.transcribeOpenai(
+                  d.http, secret, Vault.MODELS[v.p.getInt("model", 0)], audio, hint);
+        }
+        // v1.2.0: 낯선 화자 라벨(상담원·어머니·Speaker 1 등)은 여기서 정규화한다.
+        String normalized = Continuous.normalizeSpeakers(text);
+        if (!Continuous.formatted(normalized)) {
+          last = new IOException("incomplete");
+          lastEngine = engine;
+          stopKind = BacklogPolicy.STOP_NONE;
+          continue;
+        }
+        return normalized;
+      } catch (Exception e) {
+        last = e;
+        lastEngine = engine;
+        // 마지막으로 실패한 엔진 기준으로 중단 종류를 정한다(앞 엔진의 429가 뒤 엔진의 실패를 가리지 않게).
+        stopKind = BacklogPolicy.stopOnError(String.valueOf(e.getMessage()));
+        if (!EngineSettings.shouldFallback(String.valueOf(e.getMessage()))) break;
+      }
+    }
+    if (last == null) return null;
+    if (!stopKind.isEmpty()) {
+      Backlog.markStop(v, stopKind, Backlog.today());
+      v.log(
+          "기존 미정리 정리 중단 · "
+              + (BacklogPolicy.STOP_429.equals(stopKind) ? "429 한도" : "인증 오류 · 키 확인"));
+      return null;
+    }
+    throw last;
   }
 
   void rememberGeminiDeletes(List<String> names) {

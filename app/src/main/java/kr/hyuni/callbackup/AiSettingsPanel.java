@@ -76,6 +76,7 @@ final class AiSettingsPanel {
     card.addView(contextCorrection(host));
     card.addView(backlogSection(host));
     card.addView(summaryBackfillSection(host));
+    card.addView(phoneLookupSection(host));
 
     if (host.p.getLong("enabled", 0) > 0) {
       host.btn(card, "기기 녹음 한 건 골라 대화 정리", false, host::choose);
@@ -85,6 +86,88 @@ final class AiSettingsPanel {
     // 관리 섹션을 그 카드 자리로 쓴다.
     if (!cardViews.containsKey(EngineSettings.WHISPER)) cardViews.put(EngineSettings.WHISPER, onDevice);
     return cardViews;
+  }
+
+  // 미저장 번호의 상호명을 Gemini 구글 검색 그라운딩으로 먼저 확인(v1.2.0). 기본 꺼짐.
+  // 무료 외부 번호 검색 버튼은 상대 이름 지정 시트에 항상 들어 있다.
+  static View phoneLookupSection(MainActivity host) {
+    LinearLayout box = new LinearLayout(host);
+    box.setOrientation(LinearLayout.VERTICAL);
+    box.setBackground(host.bg(host.t.surfaceAlt, 16));
+    box.setPadding(host.dp(14), host.dp(12), host.dp(14), host.dp(12));
+
+    final boolean local = PhoneLookup.localOnly(host.v);
+    final boolean on = !local && PhoneLookup.enabled(host.p);
+
+    LinearLayout head = new LinearLayout(host);
+    head.setOrientation(LinearLayout.HORIZONTAL);
+    head.setGravity(Gravity.CENTER_VERTICAL);
+    TextView label = new TextView(host);
+    label.setText("미저장 번호 자동 조회 (웹검색 우선)");
+    label.setTextSize(16);
+    label.setTextColor(host.t.ink);
+    label.setTypeface(Typeface.DEFAULT_BOLD);
+    head.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
+    if (local) {
+      ImageView lock = new ImageView(host);
+      lock.setImageResource(R.drawable.lock_chain_overlay);
+      lock.setScaleType(ImageView.ScaleType.FIT_CENTER);
+      lock.setContentDescription(LocalModeLocks.CAPTION);
+      lock.setAlpha(0.9f);
+      lock.setClickable(true);
+      lock.setOnClickListener(v -> host.showUnlockSheet());
+      LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(host.dp(52), host.dp(34));
+      llp.leftMargin = host.dp(6);
+      head.addView(lock, llp);
+    }
+    Switch sw = new Switch(host);
+    sw.setText("사용");
+    sw.setTextSize(13);
+    sw.setTextColor(host.t.ink);
+    sw.setChecked(on);
+    ThemeUi.tintSwitch(sw, host.t);
+    if (local) {
+      sw.setEnabled(false);
+      sw.setAlpha(0.75f);
+      sw.setVisibility(View.GONE);
+    }
+    sw.setOnCheckedChangeListener(
+        (b, checked) -> {
+          if (local) {
+            host.toast(LocalModeLocks.UNLOCK_MESSAGE);
+            host.rebuild();
+            return;
+          }
+          PhoneLookup.setEnabled(host.v, checked);
+          host.rebuild();
+        });
+    head.addView(sw);
+    box.addView(head);
+
+    TextView desc = new TextView(host);
+    desc.setText(
+        "켜면 Gemini가 구글 검색으로 미저장 번호의 상호명·업체명을 먼저 확인해요. 웹에서 확실히 확인되면 대화 내용 기반 AI 추천을 생략하고, 안 나올 때만 AI 이름 추천으로 넘어가요. 꺼져 있어도 상대 이름 지정 시트의 무료 번호 검색 버튼(네이버·Google)은 항상 쓸 수 있어요.");
+    desc.setTextSize(13);
+    desc.setTextColor(host.t.sub);
+    desc.setLineSpacing(host.dp(2), 1f);
+    LinearLayout.LayoutParams dl = new LinearLayout.LayoutParams(-1, -2);
+    dl.topMargin = host.dp(6);
+    box.addView(desc, dl);
+
+    TextView cost = new TextView(host);
+    cost.setText(
+        "※ API 비용 안내: Gemini 구글 검색 그라운딩을 쓰면 검색 호출에 따라 Gemini API 무료 한도가 더 빨리 차거나 소액 비용이 들 수 있어요.");
+    cost.setTextSize(12);
+    cost.setTextColor(host.t.sub);
+    cost.setLineSpacing(host.dp(2), 1f);
+    LinearLayout.LayoutParams cl = new LinearLayout.LayoutParams(-1, -2);
+    cl.topMargin = host.dp(4);
+    box.addView(cost, cl);
+
+    LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+    lp.bottomMargin = host.dp(10);
+    box.setLayoutParams(lp);
+    return box;
   }
 
   static int strong(MainActivity host) {

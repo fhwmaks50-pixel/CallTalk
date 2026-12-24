@@ -17,6 +17,7 @@ import android.text.TextUtils;
 import android.view.*;
 import android.view.inputmethod.EditorInfo;
 import android.widget.*;
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout;
 import com.google.android.gms.auth.api.signin.GoogleSignIn;
 import com.google.android.gms.common.api.ApiException;
 import java.io.*;
@@ -85,6 +86,13 @@ public final class InboxActivity extends ChatBase {
   boolean pendingFolderImport;
   int tab = 0;
   boolean skeletonOn, pendingRecordStart, pendingAllFiles, recListenerOn, recLoading, recWasActive;
+  // v1.2.0: 당겨서 새로고침 · 전사 대기 안내 헤더
+  SwipeRefreshLayout pullRefresh;
+  View pendingHeader;
+  TextView pendingTitle, pendingSub;
+  final Handler pendingTicker = new Handler(Looper.getMainLooper());
+  String pendingSig = "";
+  boolean refreshingList;
   int seenFullSeq;
   LinearLayout tabBar, recContainer, recBanner;
   LinearLayout tabCallView, tabMicView;
@@ -478,12 +486,12 @@ public final class InboxActivity extends ChatBase {
     if (skeleton != null && list != null) {
       if (calls) {
         skeleton.setVisibility(skeletonOn ? View.VISIBLE : View.GONE);
-        list.setVisibility(skeletonOn ? View.GONE : View.VISIBLE);
+        setCallListVisible(!skeletonOn);
         if (skeletonOn) startPulse(skeleton);
       } else {
         if (pulseView == skeleton) stopPulse();
         skeleton.setVisibility(View.GONE);
-        list.setVisibility(View.GONE);
+        setCallListVisible(false);
       }
     }
     if (searchButton != null) searchButton.setVisibility(calls ? View.VISIBLE : View.GONE);
@@ -1410,20 +1418,133 @@ public final class InboxActivity extends ChatBase {
     if (tab != 0) {
       if (pulseView == skeleton) stopPulse();
       skeleton.setVisibility(View.GONE);
-      list.setVisibility(View.GONE);
+      setCallListVisible(false);
       updateSearchSkeleton();
       return;
     }
     if (on) {
-      list.setVisibility(View.GONE);
+      setCallListVisible(false);
       skeleton.setVisibility(View.VISIBLE);
       startPulse(skeleton);
     } else {
       if (pulseView == skeleton) stopPulse();
       skeleton.setVisibility(View.GONE);
-      list.setVisibility(View.VISIBLE);
+      setCallListVisible(true);
     }
     updateSearchSkeleton();
+  }
+
+  // v1.2.0: 통화 목록은 SwipeRefreshLayout 안에 있어서 목록과 함께 감싸는 영역도 같이 보이고 숨긴다.
+  void setCallListVisible(boolean visible) {
+    if (list != null) list.setVisibility(visible ? View.VISIBLE : View.GONE);
+    if (pullRefresh != null) pullRefresh.setVisibility(visible ? View.VISIBLE : View.GONE);
+  }
+
+  // 통화 목록을 SwipeRefreshLayout 으로 감싸 위에서 아래로 당겨 새로고침할 수 있게 한다.
+  void setupPullRefresh() {
+    if (page == null || list == null) return;
+    int index = page.indexOfChild(list);
+    LinearLayout.LayoutParams lp =
+        list.getLayoutParams() instanceof LinearLayout.LayoutParams
+            ? (LinearLayout.LayoutParams) list.getLayoutParams()
+            : new LinearLayout.LayoutParams(-1, 0, 1);
+    if (index >= 0) page.removeView(list);
+    pullRefresh = new SwipeRefreshLayout(this);
+    pullRefresh.setBackgroundColor(theme.bg);
+    pullRefresh.setColorSchemeColors(theme.accent);
+    pullRefresh.setProgressBackgroundColorSchemeColor(theme.surface);
+    pullRefresh.addView(list, new SwipeRefreshLayout.LayoutParams(-1, -1));
+    if (index >= 0) page.addView(pullRefresh, index, lp);
+    else page.addView(pullRefresh, lp);
+    pullRefresh.setOnRefreshListener(
+        () -> {
+          if (!PullRefresh.canStart(refreshingList, callSelecting)) {
+            stopPullRefresh();
+            return;
+          }
+          refreshingList = true;
+          load();
+        });
+  }
+
+  void stopPullRefresh() {
+    if (pullRefresh != null && pullRefresh.isRefreshing()) pullRefresh.setRefreshing(false);
+  }
+
+  void finishPullRefresh(boolean done, boolean failed) {
+    if (!PullRefresh.shouldStop(done, failed)) return;
+    refreshingList = false;
+    stopPullRefresh();
+  }
+
+  // 목록 맨 위에 방 한 줄 요약 모양으로 보여 줄 전사 대기 안내 헤더.
+  View buildPendingHeader() {
+    LinearLayout wrap = box(false);
+    LinearLayout row = box(true);
+    row.setPadding(dp(18), dp(13), dp(17), dp(13));
+    FrameLayout avatar = new FrameLayout(this);
+    avatar.setBackground(shape(theme.accentSoft, 26));
+    TextView mark = new TextView(this);
+    mark.setText("AI");
+    mark.setTextSize(13);
+    mark.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+    mark.setTextColor(theme.ink);
+    mark.setGravity(Gravity.CENTER);
+    avatar.addView(mark, new FrameLayout.LayoutParams(-1, -1));
+    row.addView(avatar, new LinearLayout.LayoutParams(dp(52), dp(52)));
+    LinearLayout body = box(false);
+    row.addView(body);
+    expand(body);
+    body.setPadding(dp(14), 0, 0, 0);
+    pendingTitle = label(body, PendingTranscribe.MESSAGE, 15, theme.ink, true);
+    pendingTitle.setMaxLines(2);
+    pendingSub = label(body, "", 13, theme.sub, false);
+    pendingSub.setPadding(0, dp(3), 0, 0);
+    pendingSub.setMaxLines(2);
+    pendingSub.setEllipsize(TextUtils.TruncateAt.END);
+    wrap.addView(row, new LinearLayout.LayoutParams(-1, -2));
+    View hair = new View(this);
+    hair.setBackgroundColor(theme.hairline);
+    LinearLayout.LayoutParams hl = new LinearLayout.LayoutParams(-1, Math.max(1, dp(1)));
+    hl.leftMargin = dp(18 + 52 + 14);
+    wrap.addView(hair, hl);
+    wrap.setVisibility(View.GONE);
+    wrap.setContentDescription("대화록 작성 중 안내");
+    return wrap;
+  }
+
+  void updatePendingHeader() {
+    if (pendingHeader == null || vault == null) return;
+    List<PendingTranscribe.Item> items =
+        PendingTranscribe.active(vault.p, System.currentTimeMillis());
+    pendingSig = PendingTranscribe.signature(items);
+    if (items.isEmpty()) {
+      pendingHeader.setVisibility(View.GONE);
+      return;
+    }
+    pendingTitle.setText(PendingTranscribe.MESSAGE);
+    pendingSub.setText(PendingTranscribe.subtitle(items));
+    pendingHeader.setVisibility(tab == 0 ? View.VISIBLE : View.GONE);
+  }
+
+  // 2.5초마다 대기 항목을 다시 읽어, 대화록(.txt)이 생겨 목록에서 빠지면 목록을 자동으로 다시 읽는다.
+  void tickPending() {
+    pendingTicker.removeCallbacksAndMessages(null);
+    if (!screenActive || vault == null || isFinishing() || isDestroyed()) return;
+    String before = pendingSig;
+    List<PendingTranscribe.Item> items =
+        PendingTranscribe.active(vault.p, System.currentTimeMillis());
+    String now = PendingTranscribe.signature(items);
+    if (items.isEmpty()) {
+      if (pendingHeader != null) pendingHeader.setVisibility(View.GONE);
+    } else if (pendingHeader != null) {
+      pendingTitle.setText(PendingTranscribe.MESSAGE);
+      pendingSub.setText(PendingTranscribe.subtitle(items));
+      pendingHeader.setVisibility(tab == 0 ? View.VISIBLE : View.GONE);
+    }
+    pendingSig = now;
+    if (!before.isEmpty() && now.isEmpty() && tab == 0 && loaded) load();
+    pendingTicker.postDelayed(this::tickPending, 2500);
   }
 
   void startPulse(View target) {
@@ -1472,6 +1593,7 @@ public final class InboxActivity extends ChatBase {
   protected void onCreate(Bundle state) {
     super.onCreate(state);
     init(false, "통화");
+    setupPullRefresh();
     vault = new Vault(this);
     refreshNewBadge();
     AiKeys.resync(vault);
@@ -1541,6 +1663,8 @@ public final class InboxActivity extends ChatBase {
         });
 
     searchSkeleton = buildSkeleton(3);
+    pendingHeader = buildPendingHeader();
+    list.addHeaderView(pendingHeader, null, false);
     list.addFooterView(searchSkeleton, null, false);
     list.setAdapter(rows);
     list.setOnScrollListener(
@@ -1559,8 +1683,9 @@ public final class InboxActivity extends ChatBase {
         });
     list.setOnItemClickListener(
         (p, v, i, id) -> {
-          if (i < 0 || i >= shown.size()) return;
-          Entry entry = shown.get(i);
+          int pos = i - list.getHeaderViewsCount();
+          if (pos < 0 || pos >= shown.size()) return;
+          Entry entry = shown.get(pos);
           if (callSelecting) {
             toggleCallSelection(entry.id);
             return;
@@ -1569,9 +1694,10 @@ public final class InboxActivity extends ChatBase {
         });
     list.setOnItemLongClickListener(
         (p, v, i, id) -> {
-          if (i < 0 || i >= shown.size()) return false;
+          int pos = i - list.getHeaderViewsCount();
+          if (pos < 0 || pos >= shown.size()) return false;
           if (v != null) v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
-          enterCallSelection(shown.get(i).id);
+          enterCallSelection(shown.get(pos).id);
           return true;
         });
     Updater.check(this, false);
@@ -2192,6 +2318,8 @@ public final class InboxActivity extends ChatBase {
     KeyOverlay.offerClipboardKey(this);
     refreshRecordingState();
     if (tab == 1) refreshRecordings();
+    pendingTicker.removeCallbacksAndMessages(null);
+    tickPending();
     if (pendingAllFiles) {
       pendingAllFiles = false;
       if (pendingRecordStart) page.postDelayed(this::onAllFilesReturn, 450);
@@ -2220,6 +2348,7 @@ public final class InboxActivity extends ChatBase {
 
   protected void onStop() {
     screenActive = false;
+    pendingTicker.removeCallbacksAndMessages(null);
     if (recListenerOn) {
       Recorder.removeListener(recListener);
       recListenerOn = false;
@@ -2419,6 +2548,7 @@ public final class InboxActivity extends ChatBase {
                 if (q.isEmpty()) showAll();
                 else find(q);
                 showLocalStatus();
+                finishPullRefresh(true, false);
               });
         });
   }
@@ -2474,6 +2604,13 @@ public final class InboxActivity extends ChatBase {
       filterBar.setTextColor(theme.ink);
       filterBar.setBackground(shape(theme.pillMint, 16));
     }
+    if (pullRefresh != null) {
+      pullRefresh.setBackgroundColor(theme.bg);
+      pullRefresh.setColorSchemeColors(theme.accent);
+      pullRefresh.setProgressBackgroundColorSchemeColor(theme.surface);
+    }
+    if (pendingTitle != null) pendingTitle.setTextColor(theme.ink);
+    if (pendingSub != null) pendingSub.setTextColor(theme.sub);
     if (rows != null) rows.notifyDataSetChanged();
     // 이미 떠 있는 AI 검색 카드도 새 테마 색으로 다시 그린다.
     if (aiPanel != null && !aiCards.isEmpty()) renderAi(aiCards);
@@ -2519,6 +2656,7 @@ public final class InboxActivity extends ChatBase {
       shown.clear();
       rows.notifyDataSetChanged();
       status.setText(emptyStatusText());
+      finishPullRefresh(true, false);
       return;
     }
     final String who = owner;
@@ -2669,6 +2807,7 @@ public final class InboxActivity extends ChatBase {
           () -> {
             if (ticket != epoch) return;
             showSkeleton(false);
+            finishPullRefresh(false, true);
             if (all.isEmpty()) status.setText(message + " · 눌러서 재시도");
             else
               status.setText(
@@ -2695,7 +2834,10 @@ public final class InboxActivity extends ChatBase {
             if (!all.isEmpty()) profiles.offer();
             showSkeleton(false);
           }
-          if (done) startPrefetch(ticket);
+          if (done) {
+            finishPullRefresh(true, false);
+            startPrefetch(ticket);
+          }
           String q = query.getText().toString().trim();
           if (q.isEmpty()) {
             partnerFilter = "";

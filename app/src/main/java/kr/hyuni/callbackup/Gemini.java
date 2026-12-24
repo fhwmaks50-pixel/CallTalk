@@ -133,7 +133,9 @@ final class Gemini {
         result = generate(Continuous.SECONDARY, payload);
       }
       JSONObject candidate = result.getJSONArray("candidates").getJSONObject(0);
-      if (!"STOP".equals(candidate.optString("finishReason"))) throw new IOException("incomplete");
+      String finishReason = candidate.optString("finishReason", "");
+      // v1.2.0: MAX_TOKENS로 잘린 응답도 본문이 충분하면 전부 버리지 않고 부분 결과를 살린다.
+      if (!Continuous.finishAccepted(finishReason)) throw new IOException("incomplete");
       JSONArray output = candidate.getJSONObject("content").getJSONArray("parts");
       StringBuilder out = new StringBuilder();
       for (int i = 0; i < output.length(); i++) {
@@ -141,8 +143,11 @@ final class Gemini {
         if (!part.optBoolean("thought")) out.append(part.optString("text", ""));
       }
       String s = out.toString().trim();
-      String normalized = normalize(s);
+      String normalized = Continuous.normalizeSpeakers(normalize(s));
+      boolean partial = !"STOP".equals(finishReason);
+      if (partial && !Continuous.partialAllowed(normalized)) throw new IOException("incomplete");
       if (!Continuous.formatted(normalized)) throw new IOException("incomplete");
+      if (partial) normalized = markPartial(normalized);
       return normalized;
     } finally {
       // 평소에는 지금 클라이언트로 지우고, 백업 중단 인터셉터가 막으면 삭제 전용 클라이언트로 한 번 더 시도한다.
@@ -216,6 +221,8 @@ final class Gemini {
           String.format(
               Locale.ROOT, "[%02d:%s] %s", Integer.parseInt(d.group(1)), d.group(2), rest));
     }
+    // v1.2.0: '~와의 통화 녹음 파일입니다.' 같은 껍데기 요약은 버리고 실제 첫 대사로 대신한다.
+    if (!summary.isEmpty() && SummaryBackfillPolicy.isShellSummary(summary)) summary = "";
     if (summary.isEmpty() && !dialog.isEmpty()) {
       String first = dialog.get(0).replaceFirst("^\\[[0-9:]+\\]\\s*", "");
       Matcher w = SPEAKER.matcher(first);
@@ -227,6 +234,16 @@ final class Gemini {
     out.append(Transcript.SEPARATOR_LINE).append("\n");
     for (String line : dialog) out.append(line).append("\n");
     return out.toString().trim();
+  }
+
+  // MAX_TOKENS로 잘린 전사문 머리말에 안내 한 줄을 붙인다(대사·구분선은 그대로).
+  static final String PARTIAL_NOTE = "참고: 응답 길이 제한으로 통화 뒷부분이 빠졌어요";
+
+  static String markPartial(String normalized) {
+    if (normalized == null || normalized.isEmpty()) return "";
+    int nl = normalized.indexOf('\n');
+    if (nl < 0) return PARTIAL_NOTE + "\n" + normalized;
+    return normalized.substring(0, nl) + "\n" + PARTIAL_NOTE + normalized.substring(nl);
   }
 
   static String shorten(String text, int max) {

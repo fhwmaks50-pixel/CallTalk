@@ -152,6 +152,53 @@ final class EngineSettings {
     return join(order);
   }
 
+  // v1.2.0: 모든 준비된(켜져 있고 키가 있는) 엔진을 우선순위 순서대로 돌려준다.
+  // 1순위가 용량 초과·전사 실패로 막히면 그 다음 순위로 자동 전환할 때 쓴다.
+  static List<String> readyList(List<String> order, Set<String> enabled, Set<String> keys) {
+    List<String> out = new ArrayList<>();
+    if (order == null) return out;
+    for (String id : order) {
+      if (id == null || !(isEngine(id) || isWhisper(id))) continue;
+      boolean on = enabled != null && enabled.contains(id);
+      boolean key = keys != null && keys.contains(id);
+      if (on && key && !out.contains(id)) out.add(id);
+    }
+    return out;
+  }
+
+  // 한 파일에 시도할 엔진 순서: 처음 고른 엔진을 맨 앞에 두고, 나머지 준비된 엔진을 우선순위대로 잇는다.
+  static List<String> fallbackOrder(
+      String priorityCsv, Set<String> enabled, Set<String> keys, String first, boolean whisperReady) {
+    List<String> out = new ArrayList<>(readyList(parsePriority(priorityCsv, whisperReady), enabled, keys));
+    if (first != null && !first.isEmpty()) {
+      out.remove(first);
+      out.add(0, first);
+    }
+    return out;
+  }
+
+  // 다른 엔진으로 넘겨 볼 가치가 있는 실패인지.
+  // 413(용량 초과)·incomplete(전사 실패)·HTTP/Gemini 오류·네트워크 오류는 다음 순위로 넘기고,
+  // 파일 변경·백업 증명·로그인처럼 엔진을 바꿔도 해결되지 않는 문제는 넘기지 않는다.
+  static boolean shouldFallback(String message) {
+    String m = message == null ? "" : message.trim();
+    if (m.isEmpty()) return true;
+    switch (m) {
+      case "changed":
+      case "login":
+      case "consent":
+      case "proof":
+      case "id":
+      case "session":
+      case "delete":
+      case "uncertain":
+      case "media":
+        return false;
+      default:
+        return true;
+    }
+  }
+
   // First engine in priority order that is switched on and has a key; empty when none is ready.
   static String choose(List<String> order, Set<String> enabled, Set<String> keys) {
     if (order == null) return "";
@@ -210,6 +257,11 @@ final class EngineSettings {
     for (String e : orderForEdit(csv, whisperReady)) if (connected.contains(e)) group.add(e);
     int i = group.indexOf(id), j = i + delta;
     return i >= 0 && j >= 0 && j < group.size();
+  }
+
+  // Convenience wrapper used by callers that only know the comma-separated priority string.
+  static List<String> readyList(String priorityCsv, Set<String> enabled, Set<String> keys) {
+    return readyList(parsePriority(priorityCsv == null ? "" : priorityCsv), enabled, keys);
   }
 
   // Natural-language search prefers Gemini when a key exists, otherwise OpenAI.

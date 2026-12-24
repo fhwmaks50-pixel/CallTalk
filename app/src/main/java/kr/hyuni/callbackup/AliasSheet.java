@@ -1,8 +1,10 @@
 package kr.hyuni.callbackup;
 
 import android.content.Context;
+import android.content.Intent;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.view.Gravity;
@@ -59,6 +61,42 @@ final class AliasSheet {
     buttons.addView(clear, new LinearLayout.LayoutParams(0, -2, 1));
     s.add(buttons, 12);
 
+    // ── 번호 웹검색 (무료 · 기본 탑재, v1.2.0) ──
+    if (phone) {
+      LinearLayout webHead = new LinearLayout(room);
+      webHead.setOrientation(LinearLayout.HORIZONTAL);
+      webHead.setGravity(Gravity.CENTER_VERTICAL);
+      TextView webTitle = new TextView(room);
+      webTitle.setText("번호 웹검색");
+      webTitle.setTextSize(15);
+      webTitle.setTypeface(Typeface.DEFAULT_BOLD);
+      webTitle.setTextColor(pal.ink);
+      webHead.addView(webTitle);
+      TextView freePill = Sheet.pill(room, "무료", Sheet.MINT, pal.ink);
+      LinearLayout.LayoutParams fpl = new LinearLayout.LayoutParams(-2, -2);
+      fpl.leftMargin = room.dp(8);
+      webHead.addView(freePill, fpl);
+      s.add(webHead, 8);
+
+      TextView webCaption = new TextView(room);
+      webCaption.setText("브라우저에서 이 번호를 검색해요. 비용은 0원이에요.");
+      webCaption.setTextSize(13);
+      webCaption.setTextColor(pal.sub);
+      s.add(webCaption, 4);
+
+      LinearLayout webButtons = new LinearLayout(room);
+      webButtons.setOrientation(LinearLayout.HORIZONTAL);
+      TextView naver = button(room, pal, "네이버에서 검색", false, true);
+      naver.setOnClickListener(v -> openUrl(room, PhoneLookup.naverUrl(rawTitle)));
+      TextView google = button(room, pal, "Google에서 검색", false, true);
+      google.setOnClickListener(v -> openUrl(room, PhoneLookup.googleUrl(rawTitle)));
+      LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(0, -2, 1);
+      nlp.rightMargin = room.dp(8);
+      webButtons.addView(naver, nlp);
+      webButtons.addView(google, new LinearLayout.LayoutParams(0, -2, 1));
+      s.add(webButtons, 6);
+    }
+
     // ── AI 이름 추천 ──
     LinearLayout aiHead = new LinearLayout(room);
     aiHead.setOrientation(LinearLayout.HORIZONTAL);
@@ -85,6 +123,40 @@ final class AliasSheet {
     aiCaption.setTextSize(13);
     aiCaption.setTextColor(pal.sub);
     s.add(aiCaption, 8);
+
+    // ── AI 자동 조회 토글(기본 OFF · Gemini 구글 검색 그라운딩, API 비용 안내) ──
+    if (phone) {
+      LinearLayout autoRow = new LinearLayout(room);
+      autoRow.setOrientation(LinearLayout.HORIZONTAL);
+      autoRow.setGravity(Gravity.CENTER_VERTICAL);
+      TextView autoLabel = new TextView(room);
+      autoLabel.setText("번호 자동 조회 (웹검색 우선)");
+      autoLabel.setTextSize(14);
+      autoLabel.setTypeface(Typeface.DEFAULT_BOLD);
+      autoLabel.setTextColor(pal.ink);
+      autoRow.addView(autoLabel, new LinearLayout.LayoutParams(0, -2, 1));
+      final Switch autoSwitch = new Switch(room);
+      autoSwitch.setChecked(PhoneLookup.enabled(vault.p));
+      ThemeUi.tintSwitch(autoSwitch, pal);
+      autoRow.addView(autoSwitch);
+      s.add(autoRow, 8);
+
+      final TextView autoNote = new TextView(room);
+      autoNote.setTextSize(12);
+      autoNote.setTextColor(pal.sub);
+      autoNote.setLineSpacing(room.dp(2), 1f);
+      final String noteOn =
+          "켜짐 · Gemini가 구글 검색으로 상호명을 먼저 확인해요. 확인되면 대화 내용 추측을 생략하고, 안 나오면 아래 AI 이름 추천을 써요. Google 검색 그라운딩은 Gemini API 호출 비용이 조금 더 들 수 있어요.";
+      final String noteOff =
+          "꺼짐(기본) · 켜면 Gemini가 구글 검색으로 상호명·업체명을 먼저 확인해요. 확인되면 AI 추천을 생략하고, 안 나올 때만 대화 내용으로 추천해요. Google 검색 그라운딩 사용 시 API 호출 비용이 조금 더 들 수 있어요.";
+      autoNote.setText(PhoneLookup.enabled(vault.p) ? noteOn : noteOff);
+      s.add(autoNote, 4);
+      autoSwitch.setOnCheckedChangeListener(
+          (b, on) -> {
+            PhoneLookup.setEnabled(vault, on);
+            autoNote.setText(on ? noteOn : noteOff);
+          });
+    }
 
     final TextView aiButton = button(room, pal, "AI 이름 추천", false, true);
     s.add(aiButton, 8);
@@ -153,14 +225,18 @@ final class AliasSheet {
             status.setText(reason);
             return;
           }
-          if (transcriptRaw == null || transcriptRaw.trim().isEmpty()) {
+          if ((transcriptRaw == null || transcriptRaw.trim().isEmpty())
+              && !PhoneLookup.enabled(vault.p)) {
             status.setText("대화 내용이 없어서 이름을 추천할 수 없어요");
             return;
           }
           busy[0] = true;
           aiButton.setAlpha(0.55f);
           aiButton.setText("추천 중…");
-          status.setText("통화 대화 글만 읽어 이름을 추천하고 있어요…");
+          status.setText(
+              PhoneLookup.enabled(vault.p)
+                  ? "번호를 웹에서 먼저 확인하고, 안 나오면 통화 대화 글만 읽어 이름을 추천하고 있어요…"
+                  : "통화 대화 글만 읽어 이름을 추천하고 있어요…");
           final Context app = room.getApplicationContext();
           new Thread(
                   () -> {
@@ -247,6 +323,14 @@ final class AliasSheet {
       LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
       lp.rightMargin = room.dp(8);
       pills.addView(pill, lp);
+    }
+  }
+
+  private static void openUrl(RoomActivity room, String url) {
+    try {
+      room.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
+    } catch (Exception e) {
+      Toast.makeText(room, "브라우저를 열 수 없어요", Toast.LENGTH_SHORT).show();
     }
   }
 

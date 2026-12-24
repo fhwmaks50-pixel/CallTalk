@@ -122,6 +122,13 @@ final class AiKeys {
     return firstReady(v, false);
   }
 
+  // v1.2.0: 전사에 쓸 수 있는 원격 엔진을 우선순위 순서대로 모두. 1순위가 막히면 다음 순위로 자동 전환한다.
+  static List<String> readyEngines(Vault v) {
+    Set<String> keys = new LinkedHashSet<>(available(v));
+    Set<String> on = new LinkedHashSet<>(enabledSet(v.p));
+    return EngineSettings.readyList(priority(v.p), on, keys);
+  }
+
   // When the on-device whisper model + native lib are ready it is always available & switched on,
   // appended last unless the saved order already puts it higher.
   static String firstReady(Vault v, boolean whisperReady) {

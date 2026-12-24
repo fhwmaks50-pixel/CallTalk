@@ -628,6 +628,8 @@ public final class Backup extends Worker {
       final String target = reserved;
       if (autoWanted
           && !v.ledger(k).edit().putBoolean("hold" + k, true).commit()) throw new IOException();
+      // v1.2.0: 백업된 뒤 대화록이 만들어지기 전까지 통화 목록 맨 위에 진행 중으로 보여 준다.
+      if (autoWanted) PendingTranscribe.mark(v, k, name);
       SharedPreferences secrets = v.secure();
       boolean complete =
           transfer.send(
@@ -760,16 +762,29 @@ public final class Backup extends Worker {
     }
   }
 
+  // 엔진별 자동 전사 시도 횟수 키(v1.2.0). 엔진이 여러 개면 한 엔진의 시도 한도가
+  // 다음 순위 엔진의 첫 시도를 막지 않도록 엔진마다 따로 센다.
+  static String attemptsKey(String engine, String k) {
+    return "gemAttempts_" + (engine == null ? "" : engine) + k;
+  }
+
+  static SharedPreferences.Editor clearAttempts(SharedPreferences.Editor e, String k) {
+    e.remove("gemAttempts" + k);
+    for (String en : EngineSettings.ENGINES) e.remove(attemptsKey(en, k));
+    return e;
+  }
+
   // 보류를 풀고 왜 풀었는지 사유를 남긴다(엔진 꺼짐·키 문제·결과 형식 오류 등).
   void releaseHold(String k, String note) {
+    PendingTranscribe.clear(v, k);
     SharedPreferences.Editor e =
         v.ledger(k)
             .edit()
             .remove("hold" + k)
             .remove("gemPending" + k)
             .remove("autoPending" + k)
-            .remove("txtId" + k)
-            .remove("gemAttempts" + k);
+            .remove("txtId" + k);
+    clearAttempts(e, k);
     if (note != null && !note.isEmpty()) e.putString("holdNote" + k, note);
     e.commit();
   }
@@ -805,6 +820,8 @@ public final class Backup extends Worker {
   }
 
   // Routes a new call to the engine chosen by the user's priority list (1순위 → 2순위 → …).
+  // v1.2.0: 1순위가 용량 초과(HTTP 413 등)·전사 실패(incomplete 등)로 막히면 켜져 있고 키가 있는
+  // 다음 순위 엔진으로 자동 전환한다. 모든 엔진이 실패했을 때만 마지막 오류를 올린다.
   void autoTranscribe(
       File f, String parent, String id, JSONObject props, String hash, String k, String engine)
       throws Exception {
@@ -815,11 +832,46 @@ public final class Backup extends Worker {
           k, "3초 미만 건너뜀", EngineSettings.name(engine) + " 대화 정리 건너뜀 · 3초 미만");
       return;
     }
-    if (EngineSettings.GEMINI.equals(engine)) {
-      gemini(f, parent, id, hash, k);
-      return;
+    List<String> engines =
+        EngineSettings.fallbackOrder(
+            AiKeys.priority(v.p), AiKeys.enabledSet(v.p), AiKeys.available(v), engine, false);
+    if (engines.isEmpty()) engines = Collections.singletonList(engine);
+    Exception last = null;
+    for (int i = 0; i < engines.size(); i++) {
+      String current = engines.get(i);
+      if (current == null || current.isEmpty() || !AiKeys.ready(v, current)) continue;
+      PendingTranscribe.mark(v, k, f.getName());
+      try {
+        if (EngineSettings.GEMINI.equals(current)) gemini(f, parent, id, hash, k);
+        else transcribeEngine(f, parent, id, props, hash, k, current);
+        return;
+      } catch (Exception e) {
+        last = e;
+        String msg = String.valueOf(e.getMessage());
+        String next = nextReadyEngine(engines, i);
+        if (next.isEmpty() || !EngineSettings.shouldFallback(msg)) throw e;
+        // 실패한 엔진의 반쯤 만든 초안은 버리고 다음 엔진이 처음부터 전사한다.
+        try {
+          v.secure().edit().remove("draft" + k).apply();
+        } catch (Exception ignored) {
+        }
+        v.log(
+            EngineSettings.name(current)
+                + " 실패 → "
+                + EngineSettings.name(next)
+                + " 자동 전환 · "
+                + f.getName());
+      }
     }
-    transcribeEngine(f, parent, id, props, hash, k, engine);
+    if (last != null) throw last;
+  }
+
+  static String nextReadyEngine(List<String> engines, int index) {
+    for (int j = index + 1; j < engines.size(); j++) {
+      String id = engines.get(j);
+      if (id != null && !id.isEmpty()) return id;
+    }
+    return "";
   }
 
   // Groq / Deepgram / OpenAI auto transcription: same verified .txt upload shape as Gemini.
@@ -865,13 +917,13 @@ public final class Backup extends Worker {
         }
         if (!active() || !AiKeys.ready(v, engine)) return;
         notifyRun(EngineSettings.name(engine) + " 대화 정리 중");
-        int attempts = ledger.getInt("gemAttempts" + k, 0);
+        String ak = attemptsKey(engine, k);
+        int attempts = ledger.getInt(ak, 0);
         if (attempts >= 3) {
           releaseHold(k, "시도 한도 도달");
           throw new IOException("uncertain");
         }
-        if (!ledger.edit().putInt("gemAttempts" + k, attempts + 1).commit())
-          throw new IOException();
+        if (!ledger.edit().putInt(ak, attempts + 1).commit()) throw new IOException();
         PromptConfig promptCfg = PromptStore.get(v.c);
         String hint =
             VocabDict.hint(p.getString(VocabDict.PREF, ""), Transcript.contact(f.getName()));
@@ -887,9 +939,11 @@ public final class Backup extends Worker {
           }
         } catch (IOException e) {
           if (String.valueOf(e.getMessage()).matches("HTTP 4[0-9]{2}"))
-            ledger.edit().putInt("gemAttempts" + k, attempts).commit();
+            ledger.edit().putInt(ak, attempts).commit();
           throw e;
         }
+        // v1.2.0: 낯선 화자 라벨(상담원·어머니·Speaker 1 등)은 여기서 정규화한다.
+        text = Continuous.normalizeSpeakers(text);
         // 타임스탬프 환각 필터: 실제 길이(+여유)보다 뒤 시각으로 찍힌 가짜 줄은 지운다.
         // 대사가 모두 지워지면 Drive .txt를 저장하지 않고 보류만 깔끔히 풀어 둔다.
         text = FullRetranscribe.filterTranscript(text, durationMs);
@@ -942,15 +996,16 @@ public final class Backup extends Worker {
 
   void finishEngine(SharedPreferences ledger, SharedPreferences secrets, String k, String engine)
       throws IOException {
-    if (!ledger
-        .edit()
-        .remove("hold" + k)
-        .remove("gemPending" + k)
-        .remove("autoPending" + k)
-        .remove("txtId" + k)
-        .remove("gemAttempts" + k)
-        .remove("holdNote" + k)
-        .commit()) throw new IOException();
+    PendingTranscribe.clear(v, k);
+    SharedPreferences.Editor e =
+        ledger
+            .edit()
+            .remove("hold" + k)
+            .remove("gemPending" + k)
+            .remove("autoPending" + k)
+            .remove("txtId" + k)
+            .remove("holdNote" + k);
+    if (!clearAttempts(e, k).commit()) throw new IOException();
     secrets.edit().remove("draft" + k).apply();
     v.log(EngineSettings.name(engine) + " 대화 정리 저장 완료");
   }
@@ -995,13 +1050,13 @@ public final class Backup extends Worker {
         }
         if (!active() || !AiKeys.ready(v, EngineSettings.GEMINI)) return;
         notifyRun("Gemini 대화 정리 중");
-        int attempts = ledger.getInt("gemAttempts" + k, 0);
+        String ak = attemptsKey(EngineSettings.GEMINI, k);
+        int attempts = ledger.getInt(ak, 0);
         if (attempts >= 3) {
           releaseHold(k, "시도 한도 도달");
           throw new IOException("uncertain");
         }
-        if (!ledger.edit().putInt("gemAttempts" + k, attempts + 1).commit())
-          throw new IOException();
+        if (!ledger.edit().putInt(ak, attempts + 1).commit()) throw new IOException();
         try {
           PromptConfig promptCfg = PromptStore.get(v.c);
           String hint =
@@ -1014,9 +1069,10 @@ public final class Backup extends Worker {
           }
         } catch (IOException e) {
           if (String.valueOf(e.getMessage()).matches("Gemini (4[0-9]{2}|5[0-9]{2})"))
-            ledger.edit().putInt("gemAttempts" + k, attempts).commit();
+            ledger.edit().putInt(ak, attempts).commit();
           throw e;
         }
+        text = Continuous.normalizeSpeakers(text);
         // 타임스탬프 환각 필터: 실제 길이(+여유)보다 뒤 시각으로 찍힌 가짜 줄은 지운다.
         text = FullRetranscribe.filterTranscript(text, durationMs);
         if (FullRetranscribe.emptyAfterFilter(text)) {
@@ -1066,15 +1122,16 @@ public final class Backup extends Worker {
 
   void finishGemini(SharedPreferences ledger, SharedPreferences secrets, String k)
       throws IOException {
-    if (!ledger
-        .edit()
-        .remove("hold" + k)
-        .remove("gemPending" + k)
-        .remove("autoPending" + k)
-        .remove("txtId" + k)
-        .remove("gemAttempts" + k)
-        .remove("holdNote" + k)
-        .commit()) throw new IOException();
+    PendingTranscribe.clear(v, k);
+    SharedPreferences.Editor e =
+        ledger
+            .edit()
+            .remove("hold" + k)
+            .remove("gemPending" + k)
+            .remove("autoPending" + k)
+            .remove("txtId" + k)
+            .remove("holdNote" + k);
+    if (!clearAttempts(e, k).commit()) throw new IOException();
     secrets.edit().remove("draft" + k).apply();
     v.log("Gemini 대화 정리 저장 완료");
   }

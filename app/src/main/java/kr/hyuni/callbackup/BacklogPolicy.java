@@ -149,13 +149,20 @@ final class BacklogPolicy {
     return remaining(todayCount, cap) > 0;
   }
 
-  // 사용자가 켠 엔진 중 키가 있는 것만, 저장된 순위 순서(1순위 → …)로 고른다.
-  // 꺼 둔 엔진은 키가 있어도 절대 고르지 않으며, 원격 전송 엔진만 후보로 둔다.
-  static String pickEngine(String priorityCsv, Set<String> enabled, Set<String> keys) {
+  // v1.2.0: 켜져 있고 키가 있는 원격 전사 엔진을 우선순위 순서대로 모두(1순위 → 다음 순위 …).
+  // 1순위가 용량 초과·전사 실패로 막히면 다음 엔진으로 자동 전환한다. whisper·꺼진 엔진은 제외.
+  static List<String> readyEngines(String priorityCsv, Set<String> enabled, Set<String> keys) {
     List<String> remote = new ArrayList<>();
     for (String id : EngineSettings.parsePriority(priorityCsv == null ? "" : priorityCsv, false))
       if (EngineSettings.isEngine(id)) remote.add(id);
-    return EngineSettings.choose(remote, enabled, keys);
+    return EngineSettings.readyList(remote, enabled, keys);
+  }
+
+  // 사용자가 켠 엔진 중 키가 있는 것만, 저장된 순위 순서(1순위 → …)로 고른다.
+  // 꺼 둔 엔진은 키가 있어도 절대 고르지 않으며, 원격 전송 엔진만 후보로 둔다.
+  static String pickEngine(String priorityCsv, Set<String> enabled, Set<String> keys) {
+    List<String> ready = readyEngines(priorityCsv, enabled, keys);
+    return ready.isEmpty() ? "" : ready.get(0);
   }
 
   // 이미 대화 정리본(.txt)이 있는지: 같은 이름 계열(stem) 또는 같은 audioId를 가리키는 .txt.

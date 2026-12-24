@@ -80,6 +80,17 @@ final class CallerNameSuggester {
       return new Outcome(null, "AI 이름 추천을 지금 쓸 수 없어요");
     String secret = AiKeys.get(v, engine);
     if (secret.isEmpty()) return new Outcome(null, "AI 엔진 키를 먼저 연결해 주세요");
+    // v1.2.0: 1순위 — AI 자동 조회 토글이 켜져 있으면 Gemini 구글 검색으로 번호의 상호명을 먼저 확인한다.
+    // 웹에서 상호명이 확실히 확인되면 대화 내용 기반 AI 추천(추측)은 생략한다.
+    if (PhoneLookup.enabled(v.p)) {
+      String confirmed = PhoneLookup.confirm(v, rawTitle);
+      if (!confirmed.isEmpty()) {
+        List<String> found = Collections.singletonList(confirmed);
+        AliasStore.cacheSuggestions(c, rawTitle, found);
+        return new Outcome(found, "");
+      }
+    }
+    // 2순위 — 웹에서 확인되지 않을 때만 대화 내용으로 AI 추천을 받는다.
     String transcript = ContactAliases.transcriptSnippet(transcriptRaw);
     if (transcript.isEmpty()) return new Outcome(null, "대화 내용이 없어서 이름을 추천할 수 없어요");
 
