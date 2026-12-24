@@ -415,14 +415,11 @@ public final class Backup extends Worker {
           }
           if (Continuous.authRequired(e)) return stopForAuth(f, e);
           failure = e;
-          // v1.2.2: AI 한도(429)·인증 오류(401/403)는 인라인 재시도하지 않고 자동 정리를 멈춘다.
-          // 롤백되는 시도 횟수와 함께 무한 재시도·과금 루프가 되던 경로를 막는다.
+          // v1.2.2: AI 한도(429)·인증 오류(401/403)는 인라인 재시도하지 않는다.
+          // (중단 기록은 AI 호출을 실제로 한 autoTranscribe 안에서만 남긴다 — Drive 오류와 구분)
           String quota = aiStopKind(e);
           if (!quota.isEmpty()) {
-            recordAiStop(p, quota);
-            v.log(
-                "AI 자동 정리 중단 · "
-                    + (SummaryBackfillPolicy.STOP_429.equals(quota) ? "429 한도" : "인증 오류 · 키 확인"));
+            // 인라인 재시도 생략
           } else if (Continuous.transientError(e)) {
             // Retry the same file inline with short waits, then move on to the next file
             // instead of aborting the whole queue and waiting for WorkManager backoff.
@@ -456,15 +453,7 @@ public final class Backup extends Worker {
                 if (Continuous.authRequired(again)) return stopForAuth(f, again);
                 failure = again;
                 String quotaAgain = aiStopKind(again);
-                if (!quotaAgain.isEmpty()) {
-                  recordAiStop(p, quotaAgain);
-                  v.log(
-                      "AI 자동 정리 중단 · "
-                          + (SummaryBackfillPolicy.STOP_429.equals(quotaAgain)
-                              ? "429 한도"
-                              : "인증 오류 · 키 확인"));
-                  break;
-                }
+                if (!quotaAgain.isEmpty()) break;
                 if (!Continuous.transientError(again)) break;
               }
             }
@@ -475,7 +464,15 @@ public final class Backup extends Worker {
           if (failures == 0) p.edit().remove("lastError").remove("reconnecting").apply();
         } else {
           failures++;
-          if (Continuous.transientError(failure)) {
+          String quota = aiStopKind(failure);
+          if (!quota.isEmpty()) {
+            // AI 한도·인증 중단: 같은 파일을 3분 뒤 다시 돌 필요가 없다(autoAiStop 이 다음 날·키 저장까지 막는다).
+            streak.reset();
+            String qmsg = f.getName() + " · " + Vault.error(failure) + " · 원본 유지";
+            v.log(qmsg);
+            error(qmsg, failure);
+            if (manual != null) progress("AI · " + Vault.error(failure));
+          } else if (Continuous.transientError(failure)) {
             v.ledger(k)
                 .edit()
                 .putLong("retry" + k, BackupRetry.cooldownUntil(System.currentTimeMillis()))
@@ -919,7 +916,10 @@ public final class Backup extends Worker {
         last = e;
         String msg = String.valueOf(e.getMessage());
         String next = nextReadyEngine(engines, i);
-        if (next.isEmpty() || !EngineSettings.shouldFallback(msg)) throw e;
+        if (next.isEmpty() || !EngineSettings.shouldFallback(msg)) {
+          noteAiStopIfAny(e);
+          throw e;
+        }
         // 실패한 엔진의 반쯤 만든 초안은 버리고 다음 엔진이 처음부터 전사한다.
         try {
           v.secure().edit().remove("draft" + k).apply();
@@ -933,7 +933,21 @@ public final class Backup extends Worker {
                 + f.getName());
       }
     }
-    if (last != null) throw last;
+    if (last != null) {
+      noteAiStopIfAny(last);
+      throw last;
+    }
+  }
+
+  // AI 호출(autoTranscribe 안)에서 429·401/403으로 막혔을 때만 자동 정리 중단을 기록한다.
+  // Drive API 가 같은 코드를 돌려줘도 이 경로를 타지 않아 AI 엔진이 엉뚱하게 멈추지 않는다.
+  void noteAiStopIfAny(Exception e) {
+    String kind = aiStopKind(e);
+    if (kind.isEmpty()) return;
+    recordAiStop(p, kind);
+    v.log(
+        "AI 자동 정리 중단 · "
+            + (SummaryBackfillPolicy.STOP_429.equals(kind) ? "429 한도" : "인증 오류 · 키 확인"));
   }
 
   static String nextReadyEngine(List<String> engines, int index) {

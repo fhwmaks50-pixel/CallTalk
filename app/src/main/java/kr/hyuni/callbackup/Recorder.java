@@ -230,6 +230,8 @@ public final class Recorder extends Service {
   private BufferedOutputStream pcmStream;
   private PowerManager.WakeLock wake;
   private volatile boolean stopRequested;
+  // 이 서비스 인스턴스의 캡처 스레드가 지금 finalizeRecording(인코딩)을 돌리고 있는지.
+  private volatile boolean ownsFinalize;
   private volatile long totalSamples;
   // 전체 구간 평균 RMS·최대 피크 계산용(캡처 스레드에서만 누적).
   private volatile double sampleSqSum;
@@ -263,7 +265,8 @@ public final class Recorder extends Service {
     }
     if (finalizing) {
       // 저장(인코딩)이 끝나기 전에는 새 녹음을 시작하지 않는다. 새 녹음이 이전 파일·상태를
-      // 덮어쓰면 두 녹음이 모두 깨진다. 포그라운드 서비스 계약(startForeground)은 지키고 바로 내린다.
+      // 덮어쓰면 두 녹음이 모두 깨진다. 포그라운드 서비스 계약(startForeground)은 지키고,
+      // 이 인스턴스가 물려받은 정리가 없을 때만(= 다른 인스턴스가 정리 중일 때) 바로 내린다.
       try {
         if (Build.VERSION.SDK_INT >= 29)
           startForeground(
@@ -277,11 +280,14 @@ public final class Recorder extends Service {
             .show();
       } catch (Exception ignored) {
       }
-      try {
-        stopForeground(true);
-      } catch (Exception ignored) {
+      if (!ownsFinalize) {
+        // 정리를 실제로 붙잡은 인스턴스이 아니면, 진행 중인 인코딩의 포그라운드를 내리지 않는다.
+        try {
+          stopForeground(true);
+        } catch (Exception ignored) {
+        }
+        stopSelf();
       }
-      stopSelf();
       return START_NOT_STICKY;
     }
     if (!recording && !starting) {
@@ -587,15 +593,15 @@ public final class Recorder extends Service {
     }
     recording = false;
     finalizing = true;
+    ownsFinalize = true;
     stopRequested = true;
     levelValue = 0f;
     handler.removeCallbacks(ticker);
-    // 주의: 여기서 wake lock 을 풀거나 포그라운드를 내리지 않는다. 캡처 스레드가 PCM→AAC
-    // 인코딩(finalizeRecording)을 끝낼 때까지(긴 녹음은 수십 초) 프로세스가 잠들거나
-    // 죽지 않아야 한다. 정리는 finalizeRecording 끝에서 한 번만 한다.
+    // 주의: 여기서 wake lock 을 풀거나 포그라운드를 내리거나 stopSelf 를 부르지 않는다.
+    // 캡처 스레드가 PCM→AAC 인코딩(finalizeRecording)을 끝낼 때까지(긴 녹음은 수십 초)
+    // 프로세스가 잠들거나 죽지 않아야 한다. 정리는 finalizeRecording 끝에서 한 번만 한다.
     RecorderWidgetProvider.refresh(this);
     notifyChanged();
-    stopSelf();
   }
 
   // 캡처 스레드에서 호출: PCM → AAC(.m4a) 인코딩·색인·초안 저장·전체 재전사 자동 시작.
@@ -603,6 +609,7 @@ public final class Recorder extends Service {
     if (!finalizing) {
       recording = false;
       finalizing = true;
+      ownsFinalize = true;
       levelValue = 0f;
       handler.removeCallbacks(ticker);
       releaseWake();
@@ -686,6 +693,7 @@ public final class Recorder extends Service {
       }
     }
     finalizing = false;
+    ownsFinalize = false;
     releaseWake();
     try {
       stopForeground(true);

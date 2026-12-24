@@ -326,7 +326,28 @@ final class RecordingShare {
 
   static void openSheet(Activity a, Target t) {
     if (a == null || a.isFinishing() || t == null) return;
-    final Content ct = load(a, t);
+    // v1.2.2: 전사본이 메모리에 없으면 큰 파일(최대 수 MB) 읽기·파싱이 필요해 UI 스레드 밖에서 준비한다.
+    boolean needsLoad = t.transcriptRaw == null || t.transcriptRaw.isEmpty();
+    if (!needsLoad) {
+      openSheetWith(a, t, load(a, t));
+      return;
+    }
+    final Context app = a.getApplicationContext();
+    new Thread(
+            () -> {
+              final Content ct = load(app, t);
+              a.runOnUiThread(
+                  () -> {
+                    if (a.isFinishing() || a.isDestroyed()) return;
+                    openSheetWith(a, t, ct);
+                  });
+            },
+            "calltalk-share-load")
+        .start();
+  }
+
+  static void openSheetWith(Activity a, Target t, Content ct) {
+    if (a == null || a.isFinishing() || t == null || ct == null) return;
     final AppTheme.Palette p = AppTheme.load(a.getSharedPreferences("vault", 0));
     final Sheet s = Sheet.open(a, "공유하기", ct.target.titleString() + " · 공유할 항목을 골라 주세요");
 
