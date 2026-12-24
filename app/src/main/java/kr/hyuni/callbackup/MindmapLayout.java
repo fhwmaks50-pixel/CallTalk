@@ -244,7 +244,9 @@ final class MindmapLayout {
     return max;
   }
 
-  // 글자를 자르지 않고 maxWidth 안에 들어오도록 줄을 나눈다(한글은 글자 단위, 공백은 줄바꿈 지점).
+  // v1.2.1: 글자를 자르지 않고 maxWidth 안에 들어오도록 줄을 나눈다.
+  // - 공백(어절) 단위로 줄을 바꾼다('일상 대화'가 '일상 대' / '화'로 끊기지 않게).
+  // - 어절 하나가 maxWidth 보다 클 때만 그 어절을 글자 단위로 나눈다.
   static List<String> wrap(String text, float maxWidth, float sizePx, Measure measure) {
     List<String> out = new ArrayList<>();
     if (text == null) return out;
@@ -255,32 +257,40 @@ final class MindmapLayout {
       return out;
     }
     StringBuilder line = new StringBuilder();
-    for (int i = 0; i < s.length(); i++) {
-      char ch = s.charAt(i);
-      if (ch == ' ') {
-        if (line.length() > 0) {
-          String with = (line + " ").trim();
-          if (measure.width(with, sizePx) > maxWidth) {
-            out.add(line.toString().trim());
-            line.setLength(0);
-          } else {
-            line.append(ch);
-          }
-        }
+    for (String word : s.split(" ")) {
+      if (word.isEmpty()) continue;
+      if (line.length() == 0) {
+        if (measure.width(word, sizePx) <= maxWidth) line.append(word);
+        else appendBrokenWord(out, line, word, maxWidth, sizePx, measure);
         continue;
       }
-      String candidate = (line + String.valueOf(ch)).trim();
+      String candidate = line + " " + word;
+      if (measure.width(candidate, sizePx) <= maxWidth) {
+        line.setLength(0);
+        line.append(candidate);
+      } else {
+        out.add(line.toString());
+        line.setLength(0);
+        if (measure.width(word, sizePx) <= maxWidth) line.append(word);
+        else appendBrokenWord(out, line, word, maxWidth, sizePx, measure);
+      }
+    }
+    if (line.length() > 0) out.add(line.toString());
+    if (out.isEmpty()) out.add(s);
+    return out;
+  }
+
+  // maxWidth 보다 큰 어절 하나만 글자 단위로 나눈다. 마지막 조각은 line 에 남겨 다음 어절과 잇는다.
+  private static void appendBrokenWord(
+      List<String> out, StringBuilder line, String word, float maxWidth, float sizePx, Measure measure) {
+    for (int i = 0; i < word.length(); i++) {
+      char ch = word.charAt(i);
+      String candidate = line + String.valueOf(ch);
       if (line.length() > 0 && measure.width(candidate, sizePx) > maxWidth) {
-        out.add(line.toString().trim());
+        out.add(line.toString());
         line.setLength(0);
       }
       line.append(ch);
     }
-    if (line.length() > 0) {
-      String last = line.toString().trim();
-      if (!last.isEmpty()) out.add(last);
-    }
-    if (out.isEmpty()) out.add(s);
-    return out;
   }
 }

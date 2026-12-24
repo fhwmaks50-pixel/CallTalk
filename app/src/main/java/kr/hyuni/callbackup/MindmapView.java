@@ -4,13 +4,17 @@ import android.app.AlertDialog;
 import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.*;
+import android.os.Build;
 import android.view.GestureDetector;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
 import android.view.View;
 import android.view.ViewParent;
+import android.view.WindowInsets;
 import android.widget.FrameLayout;
+import android.widget.ImageButton;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import java.util.*;
@@ -32,6 +36,9 @@ final class MindmapView extends FrameLayout {
   static final String DESC_FULLSCREEN = "전체화면";
   static final String DESC_CLOSE = "닫기";
   static final String DESC_FIT = "맞춤";
+  // v1.2.1: 모든 버튼을 같은 34dp 높이의 알약으로 맞춘다(맞춤=글자 알약, 전체화면·닫기=아이콘만 34dp 정사각).
+  static final int BUTTON_DP = 34;
+  static final int ICON_DP = 18;
 
   interface OnFullscreenListener {
     void onFullscreen();
@@ -39,10 +46,13 @@ final class MindmapView extends FrameLayout {
 
   private final AppTheme.Palette theme;
   private final MapCanvas canvas;
-  private final TextView fitButton, fullButton, closeButton;
+  private final TextView fitButton;
+  private final ImageButton fullButton, closeButton;
   private final LinearLayout buttons;
+  private final FrameLayout.LayoutParams buttonsLp;
   private OnFullscreenListener fullscreenListener;
   private boolean fullscreenMode;
+  private int insetTop, insetRight;
 
   MindmapView(Context c, AppTheme.Palette p) {
     super(c);
@@ -54,37 +64,75 @@ final class MindmapView extends FrameLayout {
     buttons.setOrientation(LinearLayout.HORIZONTAL);
     buttons.setGravity(Gravity.CENTER_VERTICAL);
 
-    fitButton = makeButton(FIT_LABEL, 0, DESC_FIT);
-    fitButton.setPadding(dp(10), dp(6), dp(10), dp(6));
+    fitButton = makePillButton(FIT_LABEL, DESC_FIT);
     fitButton.setOnClickListener(v -> fitView());
-    buttons.addView(fitButton);
+    buttons.addView(
+        fitButton, new LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(BUTTON_DP)));
 
-    fullButton = makeButton(FULL_LABEL, R.drawable.ic_fullscreen, DESC_FULLSCREEN);
+    fullButton = makeIconButton(R.drawable.ic_fullscreen, DESC_FULLSCREEN);
     fullButton.setOnClickListener(
         v -> {
           if (fullscreenListener != null) fullscreenListener.onFullscreen();
         });
-    LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(-2, -2);
+    LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(dp(BUTTON_DP), dp(BUTTON_DP));
     flp.leftMargin = dp(6);
     buttons.addView(fullButton, flp);
 
-    closeButton = makeButton(CLOSE_LABEL, R.drawable.ic_close, DESC_CLOSE);
+    closeButton = makeIconButton(R.drawable.ic_close, DESC_CLOSE);
     closeButton.setVisibility(GONE);
-    LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-2, -2);
+    LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(dp(BUTTON_DP), dp(BUTTON_DP));
     clp.leftMargin = dp(6);
     buttons.addView(closeButton, clp);
 
-    LayoutParams blp = new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
-    blp.gravity = Gravity.TOP | Gravity.END;
-    blp.setMargins(0, dp(8), dp(8), 0);
-    addView(buttons, blp);
+    buttonsLp = new LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
+    buttonsLp.gravity = Gravity.TOP | Gravity.END;
+    applyButtonMargins();
+    addView(buttons, buttonsLp);
+
+    // 전체화면에서는 화면 끝(노치·시스템 바)을 피해 버튼 줄을 안쪽으로 넣는다(가로에서 '닫기'가 잘리지 않게).
+    setOnApplyWindowInsetsListener(
+        (v, insets) -> {
+          if (fullscreenMode && insets != null) {
+            try {
+              if (Build.VERSION.SDK_INT >= 30) {
+                Insets in =
+                    insets.getInsets(
+                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                insetTop = in.top;
+                insetRight = in.right;
+              } else {
+                insetTop = insets.getSystemWindowInsetTop();
+                insetRight = insets.getSystemWindowInsetRight();
+              }
+              applyButtonMargins();
+            } catch (Exception ignored) {
+            }
+          }
+          return insets;
+        });
   }
 
   private int dp(float v) {
     return Math.round(v * getResources().getDisplayMetrics().density);
   }
 
-  private TextView makeButton(String label, int iconRes, String desc) {
+  private void applyButtonMargins() {
+    int top = dp(8) + (fullscreenMode ? insetTop : 0);
+    int end = dp(8) + (fullscreenMode ? insetRight : 0);
+    buttonsLp.setMargins(0, top, end, 0);
+    buttons.setLayoutParams(buttonsLp);
+  }
+
+  private android.graphics.drawable.GradientDrawable pillBackground() {
+    android.graphics.drawable.GradientDrawable g = new android.graphics.drawable.GradientDrawable();
+    g.setColor(theme.dark ? 0xcc2a2f36 : 0xeeffffff);
+    g.setCornerRadius(dp(BUTTON_DP / 2f));
+    g.setStroke(Math.max(1, dp(1)), theme.cardBorder);
+    return g;
+  }
+
+  // 글자 알약('↺ 맞춤'): 고정 34dp 높이, 좌우 12dp, 최소 너비 없음.
+  private TextView makePillButton(String label, String desc) {
     TextView b = new TextView(getContext());
     b.setText(label);
     b.setTextSize(11.5f);
@@ -92,20 +140,29 @@ final class MindmapView extends FrameLayout {
     b.setTextColor(theme.ink);
     b.setGravity(Gravity.CENTER);
     b.setSingleLine(true);
-    b.setPadding(dp(10), dp(6), dp(10), dp(6));
-    if (iconRes != 0) {
-      b.setCompoundDrawablesWithIntrinsicBounds(iconRes, 0, 0, 0);
-      b.setCompoundDrawableTintList(ColorStateList.valueOf(theme.ink));
-      int sz = dp(13);
-      if (b.getCompoundDrawables()[0] != null) b.getCompoundDrawables()[0].setBounds(0, 0, sz, sz);
-      b.setCompoundDrawablePadding(dp(4));
-    }
-    android.graphics.drawable.GradientDrawable g = new android.graphics.drawable.GradientDrawable();
-    g.setColor(theme.dark ? 0xcc2a2f36 : 0xeeffffff);
-    g.setCornerRadius(dp(14));
-    g.setStroke(Math.max(1, dp(1)), theme.cardBorder);
-    b.setBackground(g);
+    b.setIncludeFontPadding(false);
+    b.setMinWidth(0);
+    b.setMinimumWidth(0);
+    b.setMinHeight(0);
+    b.setMinimumHeight(0);
+    b.setPadding(dp(12), 0, dp(12), 0);
+    b.setBackground(pillBackground());
     b.setContentDescription(desc);
+    return b;
+  }
+
+  // 아이콘만 있는 정사각 알약(34dp × 34dp, 가운데 18dp 벡터 아이콘 — 유튜브 전체화면 버튼처럼).
+  private ImageButton makeIconButton(int iconRes, String desc) {
+    ImageButton b = new ImageButton(getContext());
+    b.setImageResource(iconRes);
+    b.setScaleType(ImageView.ScaleType.FIT_CENTER);
+    int pad = Math.round((BUTTON_DP - ICON_DP) / 2f * getResources().getDisplayMetrics().density);
+    b.setPadding(pad, pad, pad, pad);
+    b.setImageTintList(ColorStateList.valueOf(theme.ink));
+    b.setBackground(pillBackground());
+    b.setContentDescription(desc);
+    b.setMinimumWidth(0);
+    b.setMinimumHeight(0);
     return b;
   }
 
@@ -113,7 +170,7 @@ final class MindmapView extends FrameLayout {
     fullscreenListener = listener;
   }
 
-  // 전체화면 모드: 카드 안 '전체화면' 버튼 대신 '닫기'(X) 버튼을 보여 준다.
+  // 전체화면 모드: 카드 안 '전체화면' 아이콘 대신 '닫기'(X) 아이콘 버튼을 보여 준다.
   void setFullscreenMode(boolean fullscreen, Runnable onClose) {
     fullscreenMode = fullscreen;
     fullButton.setVisibility(fullscreen ? GONE : VISIBLE);
@@ -122,6 +179,8 @@ final class MindmapView extends FrameLayout {
         v -> {
           if (onClose != null) onClose.run();
         });
+    applyButtonMargins();
+    requestApplyInsets();
   }
 
   boolean isFullscreenMode() {
@@ -261,8 +320,15 @@ final class MindmapView extends FrameLayout {
       MindmapLayout.Result r = computeLayout();
       layout = r;
       int desired = Math.round(Math.max(dp(210), Math.min(dp(340), r.height + dp(8))));
-      int h = resolveSize(desired, hSpec);
-      if (h <= 0) h = desired;
+      int h;
+      if (fullscreenMode) {
+        // v1.2.1: 전체화면에서는 창 높이를 100% 채운다(카드 안에서만 340dp 로 제한).
+        h = MeasureSpec.getSize(hSpec);
+        if (h <= 0) h = desired;
+      } else {
+        h = resolveSize(desired, hSpec);
+        if (h <= 0) h = desired;
+      }
       setMeasuredDimension(w, h);
       viewport.setView(w, h);
       viewport.setContent(r.width, r.height);

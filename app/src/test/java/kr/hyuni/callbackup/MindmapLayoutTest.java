@@ -154,6 +154,39 @@ public class MindmapLayoutTest {
   }
 
   @Test
+  public void rootWrapsAtWordBoundariesInsteadOfMidWord() {
+    // v1.2.1: '방값 지원과 일상 대화'가 '방값 지원과 일상 대' / '화'로 단어 중간에서 끊기지 않는다.
+    MindmapLayout.Result r =
+        MindmapLayout.compute(
+            "방값 지원과 일상 대화", Collections.singletonList("김장"), spec(), MEASURE);
+    assertEquals(Arrays.asList("방값 지원과", "일상 대화"), r.root.lines);
+    assertEquals(compact("방값 지원과 일상 대화"), compact(String.join("", r.root.lines)));
+    for (String line : r.root.lines) {
+      assertTrue(MEASURE.width(line, r.root.textPx) <= 120f + 0.01f);
+    }
+  }
+
+  @Test
+  public void wrapPrefersWordBoundariesOverMidWordCuts() {
+    // 6자 폭(120px)에서 '방값 지원과'(6자)는 한 줄에 맞고, '일상 대화'(5자)는 다음 줄로 통째로 내려간다.
+    List<String> lines = MindmapLayout.wrap("방값 지원과 일상 대화", 120f, 20f, MEASURE);
+    assertEquals(Arrays.asList("방값 지원과", "일상 대화"), lines);
+    assertFalse(lines.contains("방값 지원과 일상 대"));
+  }
+
+  @Test
+  public void wrapSplitsOnlyWhenSingleWordExceedsMaxWidth() {
+    // 공백 없는 22자 어절은 글자 단위로 나눈다(한 줄 6자씩 6+6+6+4).
+    String word = "가나다라마바사아자차카타파하가나다라마바사아";
+    List<String> lines = MindmapLayout.wrap(word, 120f, 20f, MEASURE);
+    assertEquals(4, lines.size());
+    assertEquals(word, String.join("", lines));
+    // 앞 어절은 통째로 남고, 넘치는 어절만 글자 단위로 나뉜다.
+    List<String> mixed = MindmapLayout.wrap("방값 지원과 일상대화가길어요", 120f, 20f, MEASURE);
+    assertEquals(Arrays.asList("방값 지원과", "일상대화가길", "어요"), mixed);
+  }
+
+  @Test
   public void nodeHitTestFindsBranchAndLeafHelpersWork() {
     MindmapLayout.Result r =
         MindmapLayout.compute("주제", Collections.singletonList("방값 이야기"), spec(), MEASURE);
