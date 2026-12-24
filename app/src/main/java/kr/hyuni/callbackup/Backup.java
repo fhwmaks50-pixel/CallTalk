@@ -416,9 +416,11 @@ public final class Backup extends Worker {
           if (Continuous.authRequired(e)) return stopForAuth(f, e);
           failure = e;
           // v1.2.2: AI 한도(429)·인증 오류(401/403)는 인라인 재시도하지 않는다.
-          // (중단 기록은 AI 호출을 실제로 한 autoTranscribe 안에서만 남긴다 — Drive 오류와 구분)
+          // 실제로 AI 중단이 기록된 경우(autoTranscribe 안 noteAiStopIfAny)에만 해당해,
+          // Drive API 의 HTTP 403/429 는 예전처럼 인라인 재시도를 거친다.
           String quota = aiStopKind(e);
-          if (!quota.isEmpty()) {
+          boolean aiQuota = !quota.isEmpty() && !aiStop(p, Vault.today()).isEmpty();
+          if (aiQuota) {
             // 인라인 재시도 생략
           } else if (Continuous.transientError(e)) {
             // Retry the same file inline with short waits, then move on to the next file
@@ -453,7 +455,7 @@ public final class Backup extends Worker {
                 if (Continuous.authRequired(again)) return stopForAuth(f, again);
                 failure = again;
                 String quotaAgain = aiStopKind(again);
-                if (!quotaAgain.isEmpty()) break;
+                if (!quotaAgain.isEmpty() && !aiStop(p, Vault.today()).isEmpty()) break;
                 if (!Continuous.transientError(again)) break;
               }
             }
@@ -465,7 +467,8 @@ public final class Backup extends Worker {
         } else {
           failures++;
           String quota = aiStopKind(failure);
-          if (!quota.isEmpty()) {
+          boolean aiQuota = !quota.isEmpty() && !aiStop(p, Vault.today()).isEmpty();
+          if (aiQuota) {
             // AI 한도·인증 중단: 같은 파일을 3분 뒤 다시 돌 필요가 없다(autoAiStop 이 다음 날·키 저장까지 막는다).
             streak.reset();
             String qmsg = f.getName() + " · " + Vault.error(failure) + " · 원본 유지";
