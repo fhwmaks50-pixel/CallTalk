@@ -199,7 +199,12 @@ public final class RoomActivity extends ChatBase {
     noAutoTranscribe = in.getBooleanExtra("noAuto", false);
     audio = in.getStringExtra("audio");
     owner = in.getStringExtra("owner");
+    // v1.2.2: 혹시라도 extra 가 빠진 인텐트가 들어와도 NPE 가 나지 않게 빈 문자열로 맞춘다.
+    if (audio == null) audio = "";
+    if (owner == null) owner = "";
     version = in.getStringExtra("version");
+    if (version == null) version = "";
+    if (id == null) id = "";
     markSeenOnOpen();
     personRaw = Transcript.stripCallPrefix(in.getStringExtra("title"));
     if (personRaw.isEmpty()) personRaw = "알 수 없는 상대";
@@ -1501,7 +1506,8 @@ public final class RoomActivity extends ChatBase {
                         if (!after.equals(doc.raw) && applyLocal(doc.raw, after)) {
                           // 요약 줄만 바뀌었으니 지문을 새 전사문으로 다시 맞춰 '오래된 브리핑' 경고를 막는다.
                           data.fp = Briefing.fingerprint(doc.raw);
-                          Briefing.save(app, id, data);
+                          // fsync 이 드는 저장이라 메인 스레드에서 돌리지 않는다.
+                          worker.execute(() -> Briefing.save(app, id, data));
                         }
                       }
                       if (roomTab == 1) renderBriefing();
@@ -3016,7 +3022,13 @@ public final class RoomActivity extends ChatBase {
                     .url(Drive.BASE + "/" + id + "?alt=media")
                     .header("Range", "bytes=" + pos + "-" + end)
                     .build());
+        // close() 가 check 와 할당 사이에 끼어들어도 곷 취소되지 않은 채 남지 않게 한다.
+        if (closed) {
+          inflight.cancel();
+          throw new IOException("closed");
+        }
         try (Response r = inflight.execute()) {
+          if (closed) throw new IOException("closed");
           if (r.code() != 206 || !r.header("Content-Range", "").startsWith("bytes " + pos + "-"))
             throw new IOException();
           chunk = r.body().bytes();

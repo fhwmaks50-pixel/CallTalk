@@ -273,6 +273,12 @@ public final class MainActivity extends Activity {
   protected void onDestroy() {
     stopFastRefresh();
     fastStatus = null;
+    // v1.2.2: KeyGuide 의 static View 가 Activity 를 붙잡고 남지 않게 정리한다(메모리 누수 방지).
+    try {
+      KeyGuide.closeOverlay();
+      KeyGuide.hideInApp();
+    } catch (Exception ignored) {
+    }
     io.shutdownNow();
     super.onDestroy();
   }
@@ -1590,8 +1596,26 @@ public final class MainActivity extends Activity {
       toast("백업 현황에서 자동 백업을 켜 주세요");
       return;
     }
-    List<File> fs = v.files();
-    if (fs.isEmpty()) {
+    // v1.2.2: 폴더 훑기·MediaStore 조회(v.files)는 수가 많으면 느려서 백그라운드에서 한다.
+    io.execute(
+        () -> {
+          final List<File> fs;
+          try {
+            fs = v.files();
+          } catch (Exception e) {
+            runOnUiThread(() -> toast("기기 녹음을 읽지 못했어요"));
+            return;
+          }
+          runOnUiThread(
+              () -> {
+                if (isFinishing() || isDestroyed()) return;
+                showChooseDialog(fs);
+              });
+        });
+  }
+
+  void showChooseDialog(List<File> fs) {
+    if (fs == null || fs.isEmpty()) {
       toast("기기에 녹음이 없어요");
       return;
     }

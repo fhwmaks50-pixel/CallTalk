@@ -45,6 +45,8 @@ public final class RecordingActivity extends ChatBase {
   boolean sawRecording, stopping, ticking, atBottom = true, shownChunkOff;
   boolean nameDialogShown;
   long lastElapsed;
+  // 정지 후 저장을 기다리는 마감 시각. 화면을 나갔다 돌아와도 이어서 기다리게 한다.
+  long stopDeadline;
   int blinkPhase, idleTicks, shownLines;
   String shownStatus = "";
 
@@ -52,7 +54,6 @@ public final class RecordingActivity extends ChatBase {
   protected void onCreate(Bundle saved) {
     super.onCreate(saved);
     buildUi();
-    ticker.post(tick);
   }
 
   void buildUi() {
@@ -299,7 +300,8 @@ public final class RecordingActivity extends ChatBase {
     stopBtn.setText("저장 중…");
     stopBtn.setBackground(shape(0xffb9bec6, 28));
     Recorder.stop(this);
-    waitStop(System.currentTimeMillis() + STOP_WAIT_MS);
+    stopDeadline = System.currentTimeMillis() + STOP_WAIT_MS;
+    waitStop(stopDeadline);
   }
 
   // Recorder.stop → 서비스가 PCM 을 AAC(.m4a)로 마무리·색인하고 초안을 저장할 때까지(최대 8초) 기다린다.
@@ -400,6 +402,8 @@ public final class RecordingActivity extends ChatBase {
       ticking = true;
       ticker.post(tick);
     }
+    // v1.2.2: 정지 대기(waitStop) 폴링은 onPause 에서 취소된다. 돌아오면 기다리던 마감 시각으로 이어 간다.
+    if (stopping) waitStop(stopDeadline);
   }
 
   @Override

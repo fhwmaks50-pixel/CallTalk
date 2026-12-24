@@ -121,7 +121,8 @@ public final class InboxActivity extends ChatBase {
   static final class Entry {
     String title, id, audio, name, when, version, preview, excerpt, summary;
     long date, size, modified, textSize;
-    boolean loading;
+    // UI 스레드(getView)와 프리페치 스레드가 함께 읽고 쓴다. e 를 락으로 잡고 선점한다.
+    volatile boolean loading;
 
     Entry(JSONObject t, JSONObject a) throws Exception {
       id = t.getString("id");
@@ -1215,36 +1216,46 @@ public final class InboxActivity extends ChatBase {
           sub.setMaxLines(2);
           sub.setEllipsize(TextUtils.TruncateAt.END);
           sub.setPadding(0, dp(4), 0, 0);
-          if (line == null && !e.loading && (drive != null || LocalStore.isLocal(e.id))) {
-            e.loading = true;
-            int ticket = epoch;
-            Drive d = drive;
-            previews.execute(
-                () -> {
-                  if (ticket != epoch) return;
-                  try {
-                    String rawText = read(d, e);
-                    String s = Transcript.preview(rawText, e.name);
-                    Transcript parsed = new Transcript(rawText);
-                    ui(
-                        () -> {
-                          if (ticket == epoch) {
-                            e.preview = s.isEmpty() ? "빈 대화" : s;
-                            e.summary = parsed.summary;
-                            rows.notifyDataSetChanged();
-                            scheduleCacheSave(ticket, owner);
-                          }
-                        });
-                  } catch (Exception ex) {
-                    ui(
-                        () -> {
-                          if (ticket == epoch) {
-                            e.preview = "미리보기 실패 · 눌러서 다시 열기";
-                            rows.notifyDataSetChanged();
-                          }
-                        });
-                  }
-                });
+          if (line == null && (drive != null || LocalStore.isLocal(e.id))) {
+            boolean claim = false;
+            synchronized (e) {
+              if (!e.loading) {
+                e.loading = true;
+                claim = true;
+              }
+            }
+            if (claim) {
+              int ticket = epoch;
+              Drive d = drive;
+              previews.execute(
+                  () -> {
+                    if (ticket != epoch) return;
+                    try {
+                      String rawText = read(d, e);
+                      String s = Transcript.preview(rawText, e.name);
+                      Transcript parsed = new Transcript(rawText);
+                      ui(
+                          () -> {
+                            e.loading = false;
+                            if (ticket == epoch) {
+                              e.preview = s.isEmpty() ? "빈 대화" : s;
+                              e.summary = parsed.summary;
+                              rows.notifyDataSetChanged();
+                              scheduleCacheSave(ticket, owner);
+                            }
+                          });
+                    } catch (Exception ex) {
+                      ui(
+                          () -> {
+                            e.loading = false;
+                            if (ticket == epoch) {
+                              e.preview = "미리보기 실패 · 눌러서 다시 열기";
+                              rows.notifyDataSetChanged();
+                            }
+                          });
+                    }
+                  });
+            }
           }
           swipe.enabled = !selecting && vault.p.getBoolean("swipeCall", true);
           swipe.setOnSwipeCall(() -> requestCall(e));
@@ -3276,9 +3287,11 @@ public final class InboxActivity extends ChatBase {
                 if (ticket != epoch || Thread.currentThread().isInterrupted() || !screenActive)
                   return;
                 if (e.preview != null && !e.preview.isEmpty()) continue;
-                if (e.loading) continue;
                 if (!canPrefetch()) break;
-                e.loading = true;
+                synchronized (e) {
+                  if (e.loading) continue;
+                  e.loading = true;
+                }
                 boolean ok = false;
                 try {
                   String rawText = read(d, e);
@@ -3310,6 +3323,7 @@ public final class InboxActivity extends ChatBase {
   }
 
   void applyPrefetched(int ticket, Entry e, String preview, String summary) {
+    e.loading = false;
     e.preview = preview;
     e.summary = summary;
     long now = android.os.SystemClock.elapsedRealtime();

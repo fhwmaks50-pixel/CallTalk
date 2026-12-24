@@ -345,9 +345,11 @@ public final class BacklogWorker extends Worker {
 
   void rememberGeminiDeletes(List<String> names) {
     if (names == null || names.isEmpty()) return;
-    Set<String> queue = new HashSet<>(v.p.getStringSet("geminiDeleteQueue", new HashSet<>()));
-    queue.addAll(names);
-    v.p.edit().putStringSet("geminiDeleteQueue", queue).apply();
+    synchronized (Backup.GEMINI_DELETE_LOCK) {
+      Set<String> queue = new HashSet<>(v.p.getStringSet("geminiDeleteQueue", new HashSet<>()));
+      queue.addAll(names);
+      v.p.edit().putStringSet("geminiDeleteQueue", queue).apply();
+    }
   }
 
   // 항목 사이 냉각(20초). 그동안에도 끄기·조건 이탈·중단 신호를 살핀다.

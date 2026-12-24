@@ -12,6 +12,7 @@ import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.util.*;
 import java.util.concurrent.CopyOnWriteArrayList;
+import android.widget.Toast;
 
 // 현장 녹음 포그라운드 서비스 (v1.1 — AudioRecord 연속 원본 + 1분 조각 전사 큐).
 // - AudioRecord(16kHz mono PCM16)로 마이크를 한 번만 열어, PCM 을 임시 파일에 끊김 없이 이어 쓴다.
@@ -258,6 +259,29 @@ public final class Recorder extends Service {
     String action = intent == null ? ACTION_START : intent.getAction();
     if (ACTION_STOP.equals(action)) {
       stopRecording();
+      return START_NOT_STICKY;
+    }
+    if (finalizing) {
+      // 저장(인코딩)이 끝나기 전에는 새 녹음을 시작하지 않는다. 새 녹음이 이전 파일·상태를
+      // 덮어쓰면 두 녹음이 모두 깨진다. 포그라운드 서비스 계약(startForeground)은 지키고 바로 내린다.
+      try {
+        if (Build.VERSION.SDK_INT >= 29)
+          startForeground(
+              NOTIF_ID, buildNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
+        else startForeground(NOTIF_ID, buildNotification());
+      } catch (Exception ignored) {
+      }
+      try {
+        Toast.makeText(
+                getApplicationContext(), "녹음을 저장하는 중이에요 · 잠시 후 다시 시작해 주세요", Toast.LENGTH_SHORT)
+            .show();
+      } catch (Exception ignored) {
+      }
+      try {
+        stopForeground(true);
+      } catch (Exception ignored) {
+      }
+      stopSelf();
       return START_NOT_STICKY;
     }
     if (!recording && !starting) {
@@ -566,11 +590,9 @@ public final class Recorder extends Service {
     stopRequested = true;
     levelValue = 0f;
     handler.removeCallbacks(ticker);
-    releaseWake();
-    try {
-      stopForeground(true);
-    } catch (Exception ignored) {
-    }
+    // 주의: 여기서 wake lock 을 풀거나 포그라운드를 내리지 않는다. 캡처 스레드가 PCM→AAC
+    // 인코딩(finalizeRecording)을 끝낼 때까지(긴 녹음은 수십 초) 프로세스가 잠들거나
+    // 죽지 않아야 한다. 정리는 finalizeRecording 끝에서 한 번만 한다.
     RecorderWidgetProvider.refresh(this);
     notifyChanged();
     stopSelf();
@@ -598,6 +620,9 @@ public final class Recorder extends Service {
     File out = outFile;
     outFile = null;
     currentPath = "";
+    // 인코딩 도중 다른 시작 요청·상태 변경이 끼어들지 않도록 시작 시각과 전사기를 미리 붙잡아 둔다.
+    final long startedMs = startedAt;
+    final LiveTranscriber t = live;
     long durationMs = totalSamples * 1000L / SAMPLE_RATE;
     double overallRms =
         totalSamples <= 0 ? 0 : Math.sqrt(sampleSqSum / totalSamples) / 32768.0;
@@ -632,15 +657,14 @@ public final class Recorder extends Service {
     lastSavedAt = 0;
     if (saved) {
       try {
-        id = Recordings.add(this, out, startedAt, durationMs);
+        id = Recordings.add(this, out, startedMs, durationMs);
         if (!id.isEmpty()) {
           lastSavedId = id;
-          lastSavedAt = startedAt;
+          lastSavedAt = startedMs;
         }
       } catch (Exception ignored) {
       }
     }
-    LiveTranscriber t = live;
     if (t != null) {
       try {
         t.finish(1500);
@@ -662,6 +686,15 @@ public final class Recorder extends Service {
       }
     }
     finalizing = false;
+    releaseWake();
+    try {
+      stopForeground(true);
+    } catch (Exception ignored) {
+    }
+    try {
+      stopSelf();
+    } catch (Exception ignored) {
+    }
     RecorderWidgetProvider.refresh(this);
     notifyChanged();
     // 정지 후 원본 .m4a 전체를 기존 전체 전사 파이프라인으로 한 번 더 돌려 최종 전사본으로 교체한다.

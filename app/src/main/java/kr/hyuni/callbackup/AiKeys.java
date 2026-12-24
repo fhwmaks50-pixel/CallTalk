@@ -35,6 +35,7 @@ final class AiKeys {
       syncLegacy(v, engine);
       Backlog.clearAuthStop(v);
       SummaryBackfill.clearAuthStop(v);
+      Backup.clearAuthStop(v);
       return true;
     } catch (Exception e) {
       return false;
@@ -77,6 +78,7 @@ final class AiKeys {
     if (on) {
       Backlog.clearAuthStop(v);
       SummaryBackfill.clearAuthStop(v);
+      Backup.clearAuthStop(v);
     }
   }
 

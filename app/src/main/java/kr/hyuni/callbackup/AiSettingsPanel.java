@@ -1,6 +1,8 @@
 package kr.hyuni.callbackup;
 
 import android.app.Activity;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Intent;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -676,6 +678,7 @@ final class AiSettingsPanel {
           if (on) {
             Backlog.clearAuthStop(host.v);
             SummaryBackfill.clearAuthStop(host.v);
+            Backup.clearAuthStop(host.v);
           }
           host.rebuild();
         });
@@ -722,6 +725,7 @@ final class AiSettingsPanel {
           AiKeys.setOn(host.v, engine, true);
           Backlog.clearAuthStop(host.v);
           SummaryBackfill.clearAuthStop(host.v);
+          Backup.clearAuthStop(host.v);
           host.rebuild();
         });
     LinearLayout.LayoutParams sl = new LinearLayout.LayoutParams(-2, -2);
@@ -752,6 +756,25 @@ final class AiSettingsPanel {
       srl.topMargin = host.dp(8);
       box.addView(stepRow, srl);
     }
+
+    // v1.0.3: 내 AI에게 부탁하기 — 평소 쓰는 AI 채팅에 붙여넣을 키 발급 요청문을 복사한다.
+    LinearLayout askRow = new LinearLayout(host);
+    askRow.setOrientation(LinearLayout.HORIZONTAL);
+    askRow.setGravity(Gravity.CENTER_VERTICAL);
+    TextView askBtn = smallButton(host, AiAsk.BUTTON, false);
+    askBtn.setOnClickListener(v -> askAi(host, engine));
+    askRow.addView(askBtn);
+    TextView askHint = new TextView(host);
+    askHint.setText(AiAsk.HINT);
+    askHint.setTextSize(12);
+    askHint.setTextColor(host.t.sub);
+    askHint.setLineSpacing(host.dp(2), 1f);
+    LinearLayout.LayoutParams ahl = new LinearLayout.LayoutParams(0, -2, 1);
+    ahl.leftMargin = host.dp(10);
+    askRow.addView(askHint, ahl);
+    LinearLayout.LayoutParams arl = new LinearLayout.LayoutParams(-1, -2);
+    arl.topMargin = host.dp(8);
+    box.addView(askRow, arl);
 
     // foot: status + reorder (connected only) / key-guide (disconnected) / key delete
     LinearLayout foot = new LinearLayout(host);
@@ -932,6 +955,41 @@ final class AiSettingsPanel {
             AiKeys.priority(host.p), engine, delta, hasKeySet, whisperReady);
     host.p.edit().putString(EngineSettings.PREF_PRIORITY, next).apply();
     host.rebuild();
+  }
+
+  // v1.0.3/v1.2.2: 요청문을 클립보드에 복사하고 "사용 중인 AI에게 붙여넣어 주세요." 안내 창을 띄운다.
+  // 안내 창은 앱의 6종 테마를 그대로 따르는 Sheet 로 띄워, 시스템 라이트/다크와 앱 테마가
+  // 달라도 글자색과 배경이 어긋나지 않게 한다.
+  static void askAi(MainActivity host, String engine) {
+    if (host == null || host.isFinishing() || host.isDestroyed()) return;
+    String prompt = AiAsk.prompt(engine);
+    if (prompt.isEmpty()) return;
+    boolean copied = false;
+    try {
+      ClipboardManager cm = host.getSystemService(ClipboardManager.class);
+      if (cm != null) {
+        cm.setPrimaryClip(ClipData.newPlainText(AiAsk.CLIP_LABEL, prompt));
+        copied = true;
+      }
+    } catch (Exception ignored) {
+    }
+    showAskDialog(host, engine, prompt, copied);
+  }
+
+  static void showAskDialog(MainActivity host, String engine, String prompt, boolean copied) {
+    final Sheet s =
+        Sheet.open(
+            host, AiAsk.dialogTitle(engine), copied ? AiAsk.COPIED_MESSAGE : AiAsk.FAILED_MESSAGE);
+    TextView preview = new TextView(host);
+    preview.setText(prompt);
+    preview.setTextSize(13);
+    preview.setTextColor(host.t.ink);
+    preview.setLineSpacing(host.dp(3), 1f);
+    preview.setTextIsSelectable(true);
+    preview.setBackground(host.bg(host.t.field, 14));
+    preview.setPadding(host.dp(14), host.dp(12), host.dp(14), host.dp(12));
+    s.add(preview, 10);
+    s.button("확인", true, () -> s.dismiss());
   }
 
   static void showKeyGuide(MainActivity host) {

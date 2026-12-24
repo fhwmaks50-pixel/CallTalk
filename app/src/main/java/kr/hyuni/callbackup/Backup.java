@@ -415,7 +415,15 @@ public final class Backup extends Worker {
           }
           if (Continuous.authRequired(e)) return stopForAuth(f, e);
           failure = e;
-          if (Continuous.transientError(e)) {
+          // v1.2.2: AI 한도(429)·인증 오류(401/403)는 인라인 재시도하지 않고 자동 정리를 멈춘다.
+          // 롤백되는 시도 횟수와 함께 무한 재시도·과금 루프가 되던 경로를 막는다.
+          String quota = aiStopKind(e);
+          if (!quota.isEmpty()) {
+            recordAiStop(p, quota);
+            v.log(
+                "AI 자동 정리 중단 · "
+                    + (SummaryBackfillPolicy.STOP_429.equals(quota) ? "429 한도" : "인증 오류 · 키 확인"));
+          } else if (Continuous.transientError(e)) {
             // Retry the same file inline with short waits, then move on to the next file
             // instead of aborting the whole queue and waiting for WorkManager backoff.
             for (int retry = 0; retry < BackupRetry.retries(); retry++) {
@@ -447,6 +455,16 @@ public final class Backup extends Worker {
                 }
                 if (Continuous.authRequired(again)) return stopForAuth(f, again);
                 failure = again;
+                String quotaAgain = aiStopKind(again);
+                if (!quotaAgain.isEmpty()) {
+                  recordAiStop(p, quotaAgain);
+                  v.log(
+                      "AI 자동 정리 중단 · "
+                          + (SummaryBackfillPolicy.STOP_429.equals(quotaAgain)
+                              ? "429 한도"
+                              : "인증 오류 · 키 확인"));
+                  break;
+                }
                 if (!Continuous.transientError(again)) break;
               }
             }
@@ -616,9 +634,11 @@ public final class Backup extends Worker {
     long autoSince = autoReady ? AiKeys.enabledSince(v, auto) : 0;
     // 3초 미만·환각 의심으로 건너뛴 파일은 24시간 뒤 재확인에서도 자동 전사(유료 호출)를 다시 하지 않는다.
     boolean skipAuto = v.ledger(k).getBoolean("skipAuto" + k, false);
+    boolean aiStopped = !aiStop(p, Vault.today()).isEmpty();
     boolean autoWanted =
-        shouldAutoTranscribe(
-            autoReady, skipAuto, manual, time > cutoff && Rules.eligible(autoSince, time, now, true));
+        (manual || !aiStopped)
+            && shouldAutoTranscribe(
+                autoReady, skipAuto, manual, time > cutoff && Rules.eligible(autoSince, time, now, true));
     if (id == null) {
       if (reserved.isEmpty()) {
         reserved = drive.reserve();
@@ -762,6 +782,49 @@ public final class Backup extends Worker {
     }
   }
 
+  // v1.2.2: 자동 전사가 AI 한도(429)·인증 오류(401/403)를 만나면 남은 통화를 줄줄이 다시 부르지
+  // 않는다. 429 는 그날까지만, 401/403 은 키를 새로 저장하거나 엔진을 다시 켤 때까지 멈춘다.
+  static final String PREF_AI_STOP = "autoAiStop", PREF_AI_STOP_DAY = "autoAiStopDay";
+
+  static String aiStop(SharedPreferences p, String today) {
+    if (p == null) return SummaryBackfillPolicy.STOP_NONE;
+    return SummaryBackfillPolicy.normalizeStop(
+        p.getString(PREF_AI_STOP, ""), p.getString(PREF_AI_STOP_DAY, ""), today);
+  }
+
+  static void recordAiStop(SharedPreferences p, String kind) {
+    if (p == null || kind == null || kind.isEmpty()) return;
+    p.edit()
+        .putString(PREF_AI_STOP, kind)
+        .putString(PREF_AI_STOP_DAY, Vault.today())
+        .apply();
+  }
+
+  // 오류 체인에서 429·401/403 을 찾아 중단 종류를 돌려준다. 없으면 "".
+  static String aiStopKind(Throwable e) {
+    for (Throwable t = e; t != null; t = t.getCause()) {
+      String k = SummaryBackfillPolicy.stopOnError(String.valueOf(t.getMessage()));
+      if (!k.isEmpty()) return k;
+    }
+    return SummaryBackfillPolicy.STOP_NONE;
+  }
+
+  // 인증 오류 중단은 키를 새로 저장하거나 엔진을 다시 켜거나 값을 바꿀 때 풀린다.
+  static void clearAuthStop(Vault v) {
+    if (v == null || v.p == null) return;
+    if (!SummaryBackfillPolicy.STOP_401.equals(v.p.getString(PREF_AI_STOP, ""))) return;
+    v.p.edit().remove(PREF_AI_STOP).remove(PREF_AI_STOP_DAY).apply();
+  }
+
+  // v1.2.2: 시도 횟수를 되돌릴 오류인지. 잘못된 요청·키 오류 같은 4xx 거절만 되돌리고,
+  // 한도(429)·서버 오류(5xx)는 시도로 센다. 되돌리면 attempts>=3 상한과 인라인 재시도가 서로
+  // 물려 429/401/5xx 에서 호출이 무한 반복되기 때문. 순수 함수(단위 테스트 대상).
+  static boolean rollbackAttempt(String message) {
+    String m = message == null ? "" : message;
+    if (m.matches("HTTP 429") || m.matches("Gemini 429")) return false;
+    return m.matches("HTTP 4[0-9]{2}") || m.matches("Gemini 4[0-9]{2}");
+  }
+
   // 엔진별 자동 전사 시도 횟수 키(v1.2.0). 엔진이 여러 개면 한 엔진의 시도 한도가
   // 다음 순위 엔진의 첫 시도를 막지 않도록 엔진마다 따로 센다.
   static String attemptsKey(String engine, String k) {
@@ -797,20 +860,27 @@ public final class Backup extends Worker {
     if (logMessage != null && !logMessage.isEmpty()) v.log(logMessage);
   }
 
+  // geminiDeleteQueue 의 읽기-수정-쓰기는 Backup·BacklogWorker 가 같은 락으로 한 번에 하나씩만 한다.
+  static final Object GEMINI_DELETE_LOCK = new Object();
+
   void rememberGeminiDeletes(List<String> names) {
     if (names == null || names.isEmpty()) return;
-    Set<String> queue = new HashSet<>(p.getStringSet("geminiDeleteQueue", new HashSet<>()));
-    queue.addAll(names);
-    p.edit().putStringSet("geminiDeleteQueue", queue).apply();
+    synchronized (GEMINI_DELETE_LOCK) {
+      Set<String> queue = new HashSet<>(p.getStringSet("geminiDeleteQueue", new HashSet<>()));
+      queue.addAll(names);
+      p.edit().putStringSet("geminiDeleteQueue", queue).apply();
+    }
   }
 
   void retryGeminiDeletes(String secret) {
-    Set<String> queue = new HashSet<>(p.getStringSet("geminiDeleteQueue", new HashSet<>()));
-    if (queue.isEmpty()) return;
-    for (String name : new ArrayList<>(queue)) {
-      if (Gemini.retryDelete(name, secret)) queue.remove(name);
+    synchronized (GEMINI_DELETE_LOCK) {
+      Set<String> queue = new HashSet<>(p.getStringSet("geminiDeleteQueue", new HashSet<>()));
+      if (queue.isEmpty()) return;
+      for (String name : new ArrayList<>(queue)) {
+        if (Gemini.retryDelete(name, secret)) queue.remove(name);
+      }
+      p.edit().putStringSet("geminiDeleteQueue", queue).apply();
     }
-    p.edit().putStringSet("geminiDeleteQueue", queue).apply();
   }
 
   // skipAuto 표시가 붙은 파일은 자동 전사 대상을 영구히 벗어난다(순수 판정 — 단위 테스트 대상).
@@ -938,7 +1008,8 @@ public final class Backup extends Worker {
                     drive.http, secret, Vault.MODELS[p.getInt("model", 0)], audio, hint);
           }
         } catch (IOException e) {
-          if (String.valueOf(e.getMessage()).matches("HTTP 4[0-9]{2}"))
+          // 429(한도)는 시도 횟수에 포함해 3번 뒤 멈추게 하고, 나머지 4xx 거절만 횟수를 되돌린다.
+          if (rollbackAttempt(String.valueOf(e.getMessage())))
             ledger.edit().putInt(ak, attempts).commit();
           throw e;
         }
@@ -1068,7 +1139,8 @@ public final class Backup extends Worker {
             rememberGeminiDeletes(gem.failedDeletes);
           }
         } catch (IOException e) {
-          if (String.valueOf(e.getMessage()).matches("Gemini (4[0-9]{2}|5[0-9]{2})"))
+          // 429·5xx 는 시도 횟수에 포함하고(429 롤백 제거), 나머지 4xx 거절만 횟수를 되돌린다.
+          if (rollbackAttempt(String.valueOf(e.getMessage())))
             ledger.edit().putInt(ak, attempts).commit();
           throw e;
         }

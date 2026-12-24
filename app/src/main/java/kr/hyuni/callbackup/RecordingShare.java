@@ -7,6 +7,8 @@ import android.content.Intent;
 import android.graphics.*;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.Layout;
 import android.text.SpannableString;
 import android.text.Spanned;
@@ -24,6 +26,8 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.text.SimpleDateFormat;
 import java.util.*;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 // 선택형 공유: 요약·브리핑·마인드맵·전사본·원본 .m4a 중 고른 것을
 //  - 이미지로 공유: 세로 카드 PNG(1080px 폭, 최대 4000px 높이 페이지)로 그려 공유
@@ -659,6 +663,51 @@ final class RecordingShare {
     out.add(pc);
   }
 
+  // v1.2.2: MindmapView 는 생성자에서 GestureDetector → new Handler() 를 만들기 때문에 메인
+  // 스레드에서만 생성할 수 있다. 공유 카드 PNG 는 백그라운드 스레드에서 그리므로, 생성·측정·
+  // 레이아웃만 메인 스레드로 넘겨 받는다(그리기 draw 는 화면에 붙지 않은 뷰라 백그라운드 가능).
+  // 이전에는 백그라운드에서 만들어 "Can't create handler inside thread" 가 조용히 삼켜져
+  // 공유 이미지에서 마인드맵이 항상 빠졌다.
+  static MindmapView mindmapFor(
+      Context c, AppTheme.Palette p, String rootText, List<String> branchTexts, int width) {
+    if (c == null) return null;
+    final String root = rootText == null ? "" : rootText.trim();
+    final List<String> branches =
+        branchTexts == null ? Collections.emptyList() : new ArrayList<>(branchTexts);
+    final MindmapView[] holder = new MindmapView[1];
+    Runnable make =
+        () -> {
+          try {
+            MindmapView map = new MindmapView(c, p);
+            map.set(root.isEmpty() ? "브리핑" : root, branches);
+            map.measure(
+                View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+            map.layout(0, 0, map.getMeasuredWidth(), map.getMeasuredHeight());
+            holder[0] = map;
+          } catch (Throwable ignored) {
+          }
+        };
+    if (Looper.myLooper() == Looper.getMainLooper()) {
+      make.run();
+      return holder[0];
+    }
+    final CountDownLatch latch = new CountDownLatch(1);
+    new Handler(Looper.getMainLooper())
+        .post(
+            () -> {
+              make.run();
+              latch.countDown();
+            });
+    try {
+      if (!latch.await(5, TimeUnit.SECONDS)) return null;
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return null;
+    }
+    return holder[0];
+  }
+
   static List<Piece> buildPieces(Context c, AppTheme.Palette p, Content ct, boolean[] on, int width) {
     List<Piece> out = new ArrayList<>();
     boolean sel = on != null;
@@ -681,20 +730,16 @@ final class RecordingShare {
       addSpacer(out, 28);
       addLabel(out, "마인드맵", p, width);
       try {
-        MindmapView map = new MindmapView(c, p);
         String root = ct.root == null || ct.root.trim().isEmpty() ? "브리핑" : ct.root.trim();
-        map.set(root, ct.branches);
-        map.measure(
-            View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
-            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
-        int mh = Math.max(dp(c, 60), map.getMeasuredHeight());
-        map.layout(0, 0, map.getMeasuredWidth(), map.getMeasuredHeight());
-        Piece mp = new Piece();
-        mp.kind = 1;
-        mp.map = map;
-        mp.height = mh;
-        mp.gapAfter = 0;
-        out.add(mp);
+        MindmapView map = mindmapFor(c, p, root, ct.branches, width);
+        if (map != null) {
+          Piece mp = new Piece();
+          mp.kind = 1;
+          mp.map = map;
+          mp.height = Math.max(dp(c, 60), map.getMeasuredHeight());
+          mp.gapAfter = 0;
+          out.add(mp);
+        }
       } catch (Throwable ignored) {
       }
     }
