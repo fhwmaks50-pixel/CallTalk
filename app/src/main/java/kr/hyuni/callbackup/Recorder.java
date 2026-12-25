@@ -12,7 +12,6 @@ import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.util.*;
 import java.util.concurrent.CopyOnWriteArrayList;
-import android.widget.Toast;
 
 // 현장 녹음 포그라운드 서비스 (v1.1 — AudioRecord 연속 원본 + 1분 조각 전사 큐).
 // - AudioRecord(16kHz mono PCM16)로 마이크를 한 번만 열어, PCM 을 임시 파일에 끊김 없이 이어 쓴다.
@@ -272,12 +271,6 @@ public final class Recorder extends Service {
           startForeground(
               NOTIF_ID, buildNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE);
         else startForeground(NOTIF_ID, buildNotification());
-      } catch (Exception ignored) {
-      }
-      try {
-        Toast.makeText(
-                getApplicationContext(), "녹음을 저장하는 중이에요 · 잠시 후 다시 시작해 주세요", Toast.LENGTH_SHORT)
-            .show();
       } catch (Exception ignored) {
       }
       if (!ownsFinalize) {

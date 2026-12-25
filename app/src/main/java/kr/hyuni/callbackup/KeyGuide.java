@@ -98,7 +98,6 @@ final class KeyGuide {
       try {
         a.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
       } catch (Exception ex) {
-        Toast.makeText(a, "브라우저를 열 수 없어요", Toast.LENGTH_LONG).show();
       }
     }
   }

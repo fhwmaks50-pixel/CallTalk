@@ -6,7 +6,6 @@ import android.content.pm.*;
 import android.net.Uri;
 import android.os.Build;
 import android.provider.Settings;
-import android.widget.Toast;
 import androidx.core.content.FileProvider;
 import java.io.*;
 import java.util.*;
@@ -42,12 +41,8 @@ final class Updater {
     return !a.isFinishing() && !a.isDestroyed();
   }
 
-  static void tell(Activity a, String s) {
-    a.runOnUiThread(
-        () -> {
-          if (live(a)) Toast.makeText(a, s, Toast.LENGTH_LONG).show();
-        });
-  }
+  // v1.2.3: 앱 안의 토스트 안내는 모두 없앤다. 호출 흐름은 그대로 두고 표시만 하지 않는다.
+  static void tell(Activity a, String s) {}
 
   // "v1.2.3" / "1.2" → "1.2.3" / "1.2.0" 처럼 숫자 세 자리로 정규화한다. 숫자·점 외에는 거부.
   static String normalizeVersion(String raw) {

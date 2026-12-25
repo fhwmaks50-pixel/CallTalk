@@ -20,7 +20,6 @@ import android.view.Gravity;
 import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.TextView;
-import android.widget.Toast;
 import androidx.core.content.FileProvider;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -440,7 +439,6 @@ final class RecordingShare {
         true,
         () -> {
           if (!anySelected(on)) {
-            Toast.makeText(a, "공유할 항목을 하나 이상 골라 주세요", Toast.LENGTH_SHORT).show();
             return;
           }
           s.dismiss();
@@ -451,7 +449,6 @@ final class RecordingShare {
         false,
         () -> {
           if (!anySelected(on)) {
-            Toast.makeText(a, "공유할 항목을 하나 이상 골라 주세요", Toast.LENGTH_SHORT).show();
             return;
           }
           s.dismiss();
@@ -559,7 +556,6 @@ final class RecordingShare {
     if (uris == null) uris = new ArrayList<>();
     boolean hasText = text != null && !text.trim().isEmpty();
     if (uris.isEmpty() && !hasText) {
-      Toast.makeText(a, "공유할 내용을 찾지 못했어요", Toast.LENGTH_SHORT).show();
       return;
     }
     Intent send = new Intent();
@@ -589,8 +585,7 @@ final class RecordingShare {
     }
     try {
       a.startActivity(Intent.createChooser(send, "공유하기"));
-    } catch (Exception e) {
-      Toast.makeText(a, "공유할 앱을 찾지 못했어요", Toast.LENGTH_SHORT).show();
+    } catch (Exception ignored) {
     }
   }
 
@@ -611,7 +606,6 @@ final class RecordingShare {
                   () -> {
                     if (a.isFinishing() || a.isDestroyed()) return;
                     if (uris.isEmpty()) {
-                      Toast.makeText(a, "공유할 녹음 파일을 찾지 못했어요", Toast.LENGTH_LONG).show();
                       return;
                     }
                     shareUris(a, uris, "audio/mp4", null);

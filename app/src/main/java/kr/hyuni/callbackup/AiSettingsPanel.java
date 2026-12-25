@@ -19,7 +19,6 @@ import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.Switch;
 import android.widget.TextView;
-import android.widget.Toast;
 import java.util.*;
 
 // AI 대화 정리 설정: Gemini · Groq · Deepgram · ChatGPT 카드 + 맥락 교정 토글 + 온디바이스 모델 관리.
@@ -1009,8 +1008,7 @@ final class AiSettingsPanel {
   static void openSite(Activity a, String engine) {
     try {
       a.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(EngineSettings.site(engine))));
-    } catch (Exception e) {
-      Toast.makeText(a, "브라우저를 열 수 없어요", Toast.LENGTH_LONG).show();
+    } catch (Exception ignored) {
     }
   }
 }

@@ -6,7 +6,6 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.os.Build;
-import android.widget.Toast;
 
 // 홈 화면 '탭해서 녹음' 위젯의 시작 버튼.
 // - 앱 화면을 열지 않고 그 자리에서 바로 녹음을 시작한다(Recorder.start).
@@ -43,10 +42,6 @@ public final class WidgetStartReceiver extends BroadcastReceiver {
     }
     if (started) {
       RecorderWidgetProvider.refresh(context);
-      try {
-        Toast.makeText(context, "녹음을 시작했어요", Toast.LENGTH_SHORT).show();
-      } catch (Exception ignored) {
-      }
     } else {
       // ForegroundServiceStartNotAllowedException·SecurityException 등 → 그때만 앱으로 fallback.
       openApp(context);

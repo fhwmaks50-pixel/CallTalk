@@ -329,8 +329,7 @@ final class AliasSheet {
   private static void openUrl(RoomActivity room, String url) {
     try {
       room.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(url)));
-    } catch (Exception e) {
-      Toast.makeText(room, "브라우저를 열 수 없어요", Toast.LENGTH_SHORT).show();
+    } catch (Exception ignored) {
     }
   }
 

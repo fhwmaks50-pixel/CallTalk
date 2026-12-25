@@ -254,11 +254,6 @@ final class KeyOverlay {
           Sheet.MINT,
           () -> {
             boolean ok = AiKeys.save(new Vault(a), engine, text);
-            Toast.makeText(
-                    a,
-                    ok ? EngineSettings.name(engine) + " 키를 저장했어요" : "암호화 저장에 실패했어요",
-                    Toast.LENGTH_LONG)
-                .show();
             if (ok) {
               AiKeys.setOn(new Vault(a), engine, true);
               if (a instanceof MainActivity) ((MainActivity) a).rebuild();
