@@ -30,6 +30,43 @@ final class VocabDict {
     return String.join(", ", parse(String.join(",", words)));
   }
 
+  // 앞뒤 공백·BOM·연속 공백을 정리한 단어 한 개. null은 빈 문자열.
+  static String normalize(String word) {
+    if (word == null) return "";
+    return word.replace("\ufeff", "").trim().replaceAll("\\s+", " ");
+  }
+
+  // 이미 등록된 단어인지(영문 대소문자 무시, 앞뒤 공백 무시).
+  static boolean has(String csv, String word) {
+    String w = normalize(word);
+    if (w.isEmpty()) return false;
+    String key = w.toLowerCase(Locale.ROOT);
+    for (String existing : parse(csv)) {
+      if (existing.toLowerCase(Locale.ROOT).equals(key)) return true;
+    }
+    return false;
+  }
+
+  // '직접 입력'으로 바꾼 단어를 새로 등록할 수 있는지:
+  // 한 단어(쉼표 없음)이고 MAX_LEN 이하이며 아직 없고 전체가 MAX_WORDS 미만일 때만 참.
+  static boolean canAdd(String csv, String word) {
+    String w = normalize(word);
+    if (w.isEmpty() || w.length() > MAX_LEN) return false;
+    if (w.indexOf(',') >= 0 || w.indexOf('，') >= 0) return false;
+    List<String> words = parse(csv);
+    if (words.size() >= MAX_WORDS) return false;
+    return !has(csv, w);
+  }
+
+  // 단어 하나를 더한 저장용 문자열. 등록할 수 없으면 지금 문자열을 정리만 해서 그대로 돌려준다.
+  static String addWord(String csv, String word) {
+    String w = normalize(word);
+    if (!canAdd(csv, w)) return clean(csv);
+    List<String> words = parse(csv);
+    words.add(w);
+    return join(words);
+  }
+
   // 정리된 저장용 문자열.
   static String clean(String csv) {
     return join(parse(csv));

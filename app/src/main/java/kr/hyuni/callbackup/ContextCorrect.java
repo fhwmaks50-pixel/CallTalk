@@ -141,6 +141,16 @@ final class ContextCorrect {
     return new Result(text, applied, pending);
   }
 
+  // '직접 입력'으로 받은 대체 문구를 다듬는다. 앞뒤 공백과 CRLF를 정리하고,
+  // 비었거나 원문(before)과 똑같으면 빈 문자열을 돌려준다(적용하지 않음).
+  static String customReplacement(String before, String userText) {
+    String text =
+        userText == null ? "" : userText.replace("\r\n", "\n").replace('\r', '\n').trim();
+    if (text.isEmpty()) return "";
+    if (before != null && text.equals(before.trim())) return "";
+    return text;
+  }
+
   // 사용자가 확인한 제안을 대화 본문(구분선 아래)에서만 첫 번째로 바꾼다. 요약 헤더는 건드리지 않는다.
   static String applyConfirmed(String raw, String before, String after) {
     String text = raw == null ? "" : raw;

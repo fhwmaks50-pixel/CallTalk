@@ -44,9 +44,10 @@ public final class RoomActivity extends ChatBase {
   RoomBackgrounds backgrounds;
   SeekBar seek;
   MediaPlayer player;
-  // AI 정리 제안 미리듣기 시작 위치(ms) · 톡방 상단 재열기 배너
+  // AI 정리 제안 미리듣기 시작 위치(ms) · 상단 바 '교정 제안 N' 다시 열기 버튼
   long previewStart = -1;
-  TextView contextBanner;
+  LinearLayout contextBarButton;
+  TextView contextBarLabel;
   final Handler handler = new Handler(Looper.getMainLooper());
   // v1.1: 방 안 위 탭 2개(듣기 ↔ 브리핑) · 단톡방 스타일 녹음 방 · 화자 이름 · 브리핑 자료
   boolean recording;
@@ -244,6 +245,32 @@ public final class RoomActivity extends ChatBase {
     menuButton = action(bar, "≡", "메뉴", this::openMenu);
     menuButton.setTextSize(26);
     menuButton.setPadding(0, dp(4), 0, 0);
+    // 상단 바의 '교정 제안 N' 버튼. 시트를 닫거나 바깥을 눌러 사라져도
+    // 이 통화에 대기 중인 제안이 남아 있으면 언제든 여기서 다시 연다(0건이면 숨김).
+    // 안쪽 라벨은 노란 알약 고정색이고 바깥 껍데기는 LinearLayout이라
+    // applyBackground/applyRecordingLook 의 상단 바 글자색 루프가 건드리지 않는다.
+    contextBarButton = new LinearLayout(this);
+    contextBarButton.setOrientation(LinearLayout.HORIZONTAL);
+    contextBarButton.setGravity(Gravity.CENTER);
+    contextBarButton.setClickable(true);
+    contextBarButton.setContentDescription("AI 대화 정리 제안 다시 열기");
+    contextBarLabel = new TextView(this);
+    contextBarLabel.setTextSize(12);
+    contextBarLabel.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+    contextBarLabel.setTextColor(INK);
+    contextBarLabel.setGravity(Gravity.CENTER);
+    contextBarLabel.setSingleLine(true);
+    contextBarLabel.setEllipsize(TextUtils.TruncateAt.END);
+    contextBarLabel.setMaxWidth(dp(92));
+    contextBarLabel.setPadding(dp(10), dp(6), dp(10), dp(6));
+    contextBarLabel.setBackground(shape(YELLOW, 16));
+    contextBarButton.addView(contextBarLabel, new LinearLayout.LayoutParams(-2, -2));
+    contextBarButton.setVisibility(View.GONE);
+    contextBarButton.setOnClickListener(v -> openContextPendingSheet());
+    LinearLayout.LayoutParams contextBarLp = new LinearLayout.LayoutParams(-2, dp(48));
+    contextBarLp.leftMargin = dp(2);
+    // 뒤로가기(0) · 제목(1) 다음, 검색·메뉴 앞에 끼워 넣는다.
+    bar.addView(contextBarButton, 2, contextBarLp);
     searchButton.setOnClickListener(v -> toggleRoomSearch());
     buildRoomTabs();
     applyRoomTabsVisibility();
@@ -261,23 +288,6 @@ public final class RoomActivity extends ChatBase {
     LinearLayout.LayoutParams bannerLp = new LinearLayout.LayoutParams(-1, -2);
     bannerLp.setMargins(dp(10), dp(2), dp(10), dp(4));
     page.addView(editBanner, 2, bannerLp);
-    // 처리 안 된 AI 대화 정리 제안이 남아 있는 동안 헤더 바로 아래에 뜨는 알약 배너.
-    // 실수로 시트를 닫아도 여기나 ≡ 메뉴로 다시 열 수 있다.
-    contextBanner = new TextView(this);
-    contextBanner.setTextSize(13);
-    contextBanner.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
-    contextBanner.setTextColor(INK);
-    contextBanner.setGravity(Gravity.CENTER);
-    contextBanner.setSingleLine(true);
-    contextBanner.setPadding(dp(16), dp(9), dp(16), dp(9));
-    contextBanner.setBackground(shape(YELLOW, 20));
-    contextBanner.setContentDescription("AI 대화 정리 제안 다시 열기");
-    contextBanner.setVisibility(View.GONE);
-    contextBanner.setOnClickListener(v -> openContextPendingSheet());
-    LinearLayout.LayoutParams contextBannerLp = new LinearLayout.LayoutParams(-2, -2);
-    contextBannerLp.gravity = Gravity.CENTER_HORIZONTAL;
-    contextBannerLp.setMargins(dp(12), dp(6), dp(12), dp(2));
-    page.addView(contextBanner, 3, contextBannerLp);
 
     personKey = new ProfileKey(personRaw);
     backgrounds = new RoomBackgrounds(this);
@@ -1709,9 +1719,9 @@ public final class RoomActivity extends ChatBase {
     Transcript next = new Transcript(after);
     doc = next;
     if (next.lengthMs > 0) totalMs = next.lengthMs;
-    // 원문이 바뀌어 적용할 수 없게 된 제안은 바로 정리하고 배너 상태도 맞춘다.
+    // 원문이 바뀌어 적용할 수 없게 된 제안은 바로 정리하고 상단 버튼 상태도 맞춘다.
     if (ContextPending.prune(new File(getFilesDir(), ContextPending.FILE), id, after))
-      refreshContextBanner();
+      refreshContextButton();
     updateBadge();
     find(term);
     refreshCaches(after);
@@ -2695,7 +2705,7 @@ public final class RoomActivity extends ChatBase {
   void checkContextPending() {
     if (isFinishing() || isDestroyed() || doc == null) return;
     List<ContextPending.Item> items = pendingContextItems();
-    refreshContextBanner();
+    refreshContextButton();
     if (items.isEmpty()) return;
     showContextPendingSheet(items);
   }
@@ -2705,23 +2715,24 @@ public final class RoomActivity extends ChatBase {
     return ContextPending.forCall(new File(getFilesDir(), ContextPending.FILE), id);
   }
 
-  // 처리 안 된 제안이 남아 있는 동안 톡방 상단 배너를 보여 주고, 없으면 즉시 숨긴다.
-  void refreshContextBanner() {
-    if (contextBanner == null || doc == null) return;
+  // 처리 안 된 제안이 남아 있는 동안 상단 바의 '교정 제안 N' 버튼을 보여 주고, 0건이면 즉시 숨긴다.
+  void refreshContextButton() {
+    if (contextBarButton == null || doc == null) return;
     int count = pendingContextItems().size();
     if (count <= 0) {
-      contextBanner.setVisibility(View.GONE);
+      contextBarButton.setVisibility(View.GONE);
       return;
     }
-    contextBanner.setText("✨ AI 정리 제안 " + count + "건 · 열기");
-    contextBanner.setVisibility(View.VISIBLE);
+    contextBarLabel.setText("교정 제안 " + count);
+    contextBarButton.setContentDescription("AI 대화 정리 제안 " + count + "건 다시 열기");
+    contextBarButton.setVisibility(View.VISIBLE);
   }
 
-  // 배너·메뉴에서 제안 시트를 다시 연다.
+  // 상단 버튼·≡ 메뉴에서 제안 시트를 다시 연다.
   void openContextPendingSheet() {
     if (doc == null || isFinishing() || isDestroyed()) return;
     List<ContextPending.Item> items = pendingContextItems();
-    refreshContextBanner();
+    refreshContextButton();
     if (items.isEmpty()) return;
     showContextPendingSheet(items);
   }
@@ -2738,30 +2749,45 @@ public final class RoomActivity extends ChatBase {
         this::openContextPendingSheet);
   }
 
-  void showContextPendingSheet(List<ContextPending.Item> items) {
+  void showContextPendingSheet(final List<ContextPending.Item> items) {
     if (items == null || items.isEmpty() || isFinishing() || isDestroyed()) return;
-    refreshContextBanner();
-    Sheet s = Sheet.open(this, "AI 대화 정리 제안", "확실하지 않은 표현은 확인을 받은 뒤 바꿔요.");
-    // 시트를 어떻게 닫았든(적용·넘기기·바깥 터치·뒤로) 배너를 다시 맞춘다.
-    s.dialog.setOnDismissListener(d -> refreshContextBanner());
+    refreshContextButton();
+    final Sheet s = Sheet.open(this, "AI 대화 정리 제안", "확실하지 않은 표현은 확인을 받은 뒤 바꿔요.");
+    // 시트를 어떻게 닫았든(적용·넘기기·바깥 터치·뒤로) 상단 버튼을 다시 맞춘다.
+    s.dialog.setOnDismissListener(d -> refreshContextButton());
     for (ContextPending.Item it : items) {
       final ContextPending.Item item = it;
-      String applyLabel = "적용 · " + shorten(it.after, 26);
+      String label = "AI 추천 · " + shorten(it.after, 24);
       String desc = "원문: " + shorten(it.before, 34) + (it.reason.isEmpty() ? "" : " · " + it.reason);
+      List<String> actionTexts = new ArrayList<>();
+      List<Runnable> actions = new ArrayList<>();
       String previewText = ContextPending.previewButtonText(it.before, it.after);
       if (previewText != null) {
         final long previewFrom = ContextPending.previewStartMs(it.before, it.after);
-        s.rowWithAction(
-            applyLabel,
-            desc,
-            "확인 필요",
-            Sheet.YELLOW,
-            previewText,
-            () -> previewContextSegment(previewFrom),
-            () -> applyContextSuggestion(item));
-      } else {
-        s.row(applyLabel, desc, "확인 필요", Sheet.YELLOW, () -> applyContextSuggestion(item));
+        actionTexts.add(previewText);
+        actions.add(() -> previewContextSegment(previewFrom));
       }
+      actionTexts.add("직접 입력");
+      actions.add(
+          () -> {
+            s.dismiss();
+            showContextCustomDialog(item);
+          });
+      actionTexts.add("적용");
+      actions.add(
+          () -> {
+            s.dismiss();
+            applyContextSuggestion(item);
+          });
+      // 행 자체를 누르면 기존처럼 AI 추천을 그대로 적용한다.
+      s.rowWithActions(
+          label,
+          desc,
+          "확인 필요",
+          Sheet.YELLOW,
+          actionTexts.toArray(new String[0]),
+          actions.toArray(new Runnable[0]),
+          () -> applyContextSuggestion(item));
     }
     s.row(
         "모두 넘기기",
@@ -2770,7 +2796,7 @@ public final class RoomActivity extends ChatBase {
         0,
         () -> {
           ContextPending.removeCall(new File(getFilesDir(), ContextPending.FILE), id);
-          refreshContextBanner();
+          refreshContextButton();
           toast("제안을 넘겼어요");
         });
   }
@@ -2797,6 +2823,152 @@ public final class RoomActivity extends ChatBase {
     checkContextPending();
   }
 
+  // '직접 입력' 대화상자: 원문과 AI 추천을 보여 주고, 입력칸(초기값 AI 추천)에
+  // 실제 문구를 직접 받아 적용한다. 빈칸이나 원문과 똑같은 값은 적용하지 않는다.
+  void showContextCustomDialog(final ContextPending.Item it) {
+    if (it == null || isFinishing() || isDestroyed()) return;
+    LinearLayout box = new LinearLayout(this);
+    box.setOrientation(LinearLayout.VERTICAL);
+    box.setPadding(dp(22), dp(8), dp(22), dp(4));
+    TextView orig = new TextView(this);
+    orig.setText("원문\n" + it.before);
+    orig.setTextSize(13);
+    orig.setTextColor(theme.sub);
+    orig.setLineSpacing(dp(2), 1f);
+    box.addView(orig, new LinearLayout.LayoutParams(-1, -2));
+    TextView rec = new TextView(this);
+    rec.setText("AI 추천\n" + it.after);
+    rec.setTextSize(13);
+    rec.setTextColor(theme.sub);
+    rec.setLineSpacing(dp(2), 1f);
+    LinearLayout.LayoutParams rl = new LinearLayout.LayoutParams(-1, -2);
+    rl.topMargin = dp(8);
+    box.addView(rec, rl);
+    final EditText input = new EditText(this);
+    input.setText(it.after);
+    input.setHint("바꿀 문구를 직접 입력하세요");
+    input.setHintTextColor(theme.sub);
+    input.setTextColor(theme.ink);
+    input.setTextSize(16);
+    input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+    input.setSingleLine(false);
+    input.setMinLines(1);
+    input.setMaxLines(4);
+    input.setGravity(Gravity.TOP | Gravity.START);
+    input.setBackground(shape(theme.field, 12));
+    input.setPadding(dp(14), dp(12), dp(14), dp(12));
+    input.setContentDescription("직접 입력할 문구");
+    LinearLayout.LayoutParams il = new LinearLayout.LayoutParams(-1, -2);
+    il.topMargin = dp(12);
+    box.addView(input, il);
+    final TextView hint = new TextView(this);
+    hint.setText("입력칸을 고쳐 실제 문구로 바꿔 주세요 · 빈칸이나 원문 그대로는 적용되지 않아요");
+    hint.setTextSize(12);
+    hint.setTextColor(theme.sub);
+    hint.setLineSpacing(dp(2), 1f);
+    LinearLayout.LayoutParams hl = new LinearLayout.LayoutParams(-1, -2);
+    hl.topMargin = dp(8);
+    box.addView(hint, hl);
+
+    final AlertDialog dialog =
+        new AlertDialog.Builder(this)
+            .setTitle("직접 입력")
+            .setView(box)
+            .setNegativeButton("취소", null)
+            .setPositiveButton("적용", null)
+            .create();
+    dialog.show();
+    dialog
+        .getButton(AlertDialog.BUTTON_POSITIVE)
+        .setOnClickListener(
+            v -> {
+              String word =
+                  ContextCorrect.customReplacement(it.before, input.getText().toString());
+              if (word.isEmpty()) {
+                // 토스트 없이 같은 대화상자 안에서 이유를 바로 보여 준다(빈칸·원문 그대로는 적용 방지).
+                hint.setText("빈칸이거나 원문과 똑같아서 적용할 수 없어요 · 다른 문구를 입력해 주세요");
+                hint.setTextColor(theme.ink);
+                return;
+              }
+              dialog.dismiss();
+              applyContextCustom(it, word);
+            });
+    input.requestFocus();
+    input.post(input::selectAll);
+    try {
+      Window w = dialog.getWindow();
+      if (w != null)
+        w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+    } catch (Exception ignored) {
+    }
+  }
+
+  // '직접 입력'으로 바꾼 문구를 대화 본문에 반영하고, 입력한 단어를 자주 쓰는 단어에 등록할지 묻는다.
+  void applyContextCustom(ContextPending.Item it, String userWord) {
+    File file = new File(getFilesDir(), ContextPending.FILE);
+    String before = doc == null ? "" : doc.raw;
+    if (!before.contains(it.before)) {
+      ContextPending.remove(file, id, it.before);
+      toast("원문이 바뀌어서 이 제안을 넘겼어요");
+      checkContextPending();
+      return;
+    }
+    String after = ContextCorrect.applyConfirmed(before, it.before, userWord);
+    if (after.equals(before)) {
+      ContextPending.remove(file, id, it.before);
+      toast("원문이 바뀌어서 이 제안을 넘겼어요");
+      checkContextPending();
+      return;
+    }
+    if (!applyLocal(before, after)) return;
+    ContextPending.remove(file, id, it.before);
+    toast("직접 입력으로 바꿨어요");
+    refreshContextButton();
+    offerVocabAdd(userWord);
+  }
+
+  // 직접 입력한 단어가 아직 '자주 쓰는 단어'에 없고 한도 안이면 등록할지 묻는다.
+  // 질문이 끝나면(네·아니오·취소 모두) 남은 제안 시트를 이어서 연다.
+  void offerVocabAdd(String word) {
+    Vault kv = new Vault(this);
+    String csv = kv.p.getString(VocabDict.PREF, "");
+    if (!VocabDict.canAdd(csv, word)) {
+      continueContextCustom();
+      return;
+    }
+    final String target = VocabDict.normalize(word);
+    AlertDialog dialog =
+        new AlertDialog.Builder(this)
+            .setTitle("자주 쓰는 단어")
+            .setMessage("자주 쓰는 단어에도 등록하겠습니까?\n\n· " + target)
+            .setNegativeButton("아니오", null)
+            .setPositiveButton("네", (d, w) -> addVocabWord(target))
+            .create();
+    dialog.setOnDismissListener(d -> continueContextCustom());
+    dialog.show();
+  }
+
+  // '네'를 눌렀을 때만 VocabDict.PREF(자주 쓰는 단어, VocabBoard와 같은 vault prefs)에 저장한다.
+  void addVocabWord(String word) {
+    Vault kv = new Vault(this);
+    String csv = kv.p.getString(VocabDict.PREF, "");
+    String next = VocabDict.addWord(csv, word);
+    if (!next.equals(VocabDict.clean(csv))) {
+      kv.p.edit().putString(VocabDict.PREF, next).apply();
+      toast("자주 쓰는 단어에 추가했어요");
+    } else {
+      toast("자주 쓰는 단어에 추가하지 못했어요");
+    }
+  }
+
+  // 직접 입력 교정 뒤: 상단 버튼을 맞추고 남은 제안이 있으면 시트를 다시 연다.
+  void continueContextCustom() {
+    if (isFinishing() || isDestroyed()) return;
+    refreshContextButton();
+    List<ContextPending.Item> left = pendingContextItems();
+    if (!left.isEmpty()) showContextPendingSheet(left);
+  }
+
   static String shorten(String s, int max) {
     if (s == null) return "";
     String t = s.replace('\n', ' ').trim();
@@ -2807,7 +2979,7 @@ public final class RoomActivity extends ChatBase {
   protected void onResume() {
     super.onResume();
     KeyOverlay.offerClipboardKey(this);
-    refreshContextBanner();
+    refreshContextButton();
   }
 
   // 교정 알림으로 다른 통화를 열 때 기존 화면이 재사용되면 새 통화로 다시 시작한다.

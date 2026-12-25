@@ -170,4 +170,27 @@ public class ContextCorrectTest {
     assertEquals(RAW, ContextCorrect.applyConfirmed(RAW, "갈비 예약 확인", "바뀜"));
   }
 
+  @Test
+  public void customReplacementRejectsBlankAndOriginalText() {
+    String before = "[00:07] 나: 샘플식당 누를게?";
+    assertEquals("", ContextCorrect.customReplacement(before, null));
+    assertEquals("", ContextCorrect.customReplacement(before, "   "));
+    assertEquals("", ContextCorrect.customReplacement(before, before));
+    assertEquals("", ContextCorrect.customReplacement(before, "  " + before + " "));
+    assertEquals("샘플 식당", ContextCorrect.customReplacement(before, "  샘플 식당 "));
+    assertEquals("첫 줄\n둘째 줄", ContextCorrect.customReplacement(before, "첫 줄\r\n둘째 줄"));
+  }
+
+  @Test
+  public void customInputReplacesOnlyTheConfirmedSegmentInTheBody() {
+    String before = "샘플식당인데요";
+    String word = ContextCorrect.customReplacement(before, " 다른 식당 ");
+    assertEquals("다른 식당", word);
+    String next = ContextCorrect.applyConfirmed(RAW, before, word);
+    assertTrue(next.contains("[00:01] 나: 여보세요 다른 식당"));
+    assertTrue(next.startsWith("요약: 갈비 예약 확인\n" + Transcript.SEPARATOR_LINE));
+    // 원문이 이미 바뀐 통화에서는 아무 것도 바꾸지 않는다.
+    assertEquals(RAW, ContextCorrect.applyConfirmed(RAW, "없는 문장", word));
+  }
+
 }

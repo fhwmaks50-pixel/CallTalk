@@ -317,6 +317,102 @@ final class Sheet {
     return this;
   }
 
+  // Flat row with several pill actions laid out side by side under the description
+  // (e.g. ▶ 듣기 · 직접 입력 · 적용). Tapping the row itself dismisses the sheet and runs
+  // rowAction, while each pill runs only its own action (the caller decides whether to dismiss).
+  // The last pill is drawn as the primary (accent) action; the earlier ones use the soft pill.
+  Sheet rowWithActions(
+      String label,
+      String desc,
+      String badge,
+      int badgeColor,
+      String[] actionTexts,
+      Runnable[] actions,
+      Runnable rowAction) {
+    LinearLayout item = new LinearLayout(activity);
+    item.setOrientation(LinearLayout.VERTICAL);
+    item.setPadding(dp(2), dp(15), dp(2), dp(15));
+    item.setClickable(true);
+
+    LinearLayout top = new LinearLayout(activity);
+    top.setOrientation(LinearLayout.HORIZONTAL);
+    top.setGravity(Gravity.CENTER_VERTICAL);
+    TextView name = new TextView(activity);
+    name.setText(label == null ? "" : label);
+    name.setTextSize(16);
+    name.setTextColor(pal.ink);
+    name.setTypeface(Typeface.DEFAULT_BOLD);
+    top.addView(name);
+    if (badge != null && !badge.isEmpty()) {
+      TextView b = pill(activity, badge, badgeColor == 0 ? PILL_GRAY : badgeColor, pal.ink);
+      LinearLayout.LayoutParams bl = new LinearLayout.LayoutParams(-2, -2);
+      bl.leftMargin = dp(8);
+      top.addView(b, bl);
+    }
+    View gap = new View(activity);
+    top.addView(gap, new LinearLayout.LayoutParams(0, 1, 1));
+    TextView arrow = new TextView(activity);
+    arrow.setText("›");
+    arrow.setTextSize(20);
+    arrow.setTextColor(pal.chevron);
+    top.addView(arrow);
+    item.addView(top);
+
+    if (desc != null && !desc.isEmpty()) {
+      TextView d = new TextView(activity);
+      d.setText(desc);
+      d.setTextSize(13);
+      d.setTextColor(pal.sub);
+      d.setLineSpacing(dp(2), 1f);
+      LinearLayout.LayoutParams dl = new LinearLayout.LayoutParams(-1, -2);
+      dl.topMargin = dp(4);
+      item.addView(d, dl);
+    }
+
+    int n = actionTexts == null ? 0 : actionTexts.length;
+    if (actions != null && actions.length < n) n = actions.length;
+    if (n > 0) {
+      LinearLayout line = new LinearLayout(activity);
+      line.setOrientation(LinearLayout.HORIZONTAL);
+      line.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+      for (int i = 0; i < n; i++) {
+        String text = actionTexts[i];
+        Runnable run = actions[i];
+        if (text == null || text.isEmpty() || run == null) continue;
+        boolean primary = i == n - 1;
+        TextView act = new TextView(activity);
+        act.setText(text);
+        act.setTextSize(13);
+        act.setTypeface(Typeface.DEFAULT_BOLD);
+        act.setTextColor(primary ? pal.onAccent : pal.ink);
+        act.setSingleLine(true);
+        act.setGravity(Gravity.CENTER);
+        act.setPadding(dp(12), dp(7), dp(12), dp(7));
+        act.setBackground(round(primary ? pal.accent : pal.pillMint, 18, false));
+        act.setClickable(true);
+        act.setOnClickListener(v -> run.run());
+        LinearLayout.LayoutParams al = new LinearLayout.LayoutParams(-2, -2);
+        if (line.getChildCount() > 0) al.leftMargin = dp(8);
+        line.addView(act, al);
+      }
+      if (line.getChildCount() > 0) {
+        LinearLayout.LayoutParams ll = new LinearLayout.LayoutParams(-1, -2);
+        ll.topMargin = dp(8);
+        item.addView(line, ll);
+      }
+    }
+
+    column.addView(item, new LinearLayout.LayoutParams(-1, -2));
+    item.setOnClickListener(
+        v -> {
+          dismiss();
+          if (rowAction != null) rowAction.run();
+        });
+    divider();
+    capHeight();
+    return this;
+  }
+
   // Theme picker row: color-dot preview + theme name + optional 사용 중 badge.
   Sheet themeRow(AppTheme.Palette choice, boolean checked, Runnable action) {
     LinearLayout item = new LinearLayout(activity);
