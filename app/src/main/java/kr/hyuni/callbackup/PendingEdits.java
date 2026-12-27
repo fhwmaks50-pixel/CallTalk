@@ -248,4 +248,19 @@ final class PendingEdits {
       for (Item item : items) if (id.equals(item.id)) item.attempts++;
     return items;
   }
+
+  static boolean resolve(List<Item> items, Item snapshot, String remote, boolean keepEdit) {
+    Item current = find(items, snapshot.id);
+    if (current == null || !current.conflict || remote == null || !current.base.equals(snapshot.base)
+        || !current.text.equals(snapshot.text) || current.updatedAt != snapshot.updatedAt) return false;
+    if (!keepEdit || remote.equals(current.text)) items.remove(current);
+    else {
+      current.base = remote;
+      current.conflict = false;
+      current.sending = "";
+      current.attempts = 0;
+      current.updatedAt = System.currentTimeMillis();
+    }
+    return true;
+  }
 }

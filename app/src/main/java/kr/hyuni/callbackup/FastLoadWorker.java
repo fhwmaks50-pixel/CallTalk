@@ -61,23 +61,24 @@ public final class FastLoadWorker extends Worker {
       if (!stillActive()) return Result.success();
       v.p.edit().putBoolean(FastLoad.PREF_RUNNING, true).apply();
 
-      Set<String> recordedNames = Recordings.recordedNames(c);
+      Set<String> recordedNames = Recordings.driveAudioIds(c, owner);
       Set<String> stored = TranscriptStore.versions(c.getFilesDir());
       Set<String> skipSet = FastLoad.skipVersions(v.p);
       List<InboxCache.Item> items =
           InboxCache.load(new File(c.getFilesDir(), "inbox_cache.json"), owner);
+      items.removeIf(item -> Recordings.recordedAudio(recordedNames, item.audio) || DriveTranscripts.audioOnlyId(item.id));
       List<InboxCache.Item> pending =
-          FastLoadPolicy.pending(items, stored, recordedNames, skipSet);
+          FastLoadPolicy.pending(items, stored, java.util.Collections.emptySet(), skipSet);
       Drive d = null;
       if (pending.isEmpty() && items.isEmpty()) {
         // 목록 캐시가 아직 없으면 Drive 폴더를 직접 훑어 전사 완료 .txt 를 모은다.
         d = new Drive(c, null, this::stillActive);
         drive = d;
         items = driveItems(d, recordedNames);
-        pending = FastLoadPolicy.pending(items, stored, recordedNames, skipSet);
+        pending = FastLoadPolicy.pending(items, stored, java.util.Collections.emptySet(), skipSet);
       }
 
-      final int storedBefore = FastLoadPolicy.storedCount(items, stored, recordedNames);
+      final int storedBefore = FastLoadPolicy.storedCount(items, stored, java.util.Collections.emptySet());
       final int total = storedBefore + pending.size();
       FastLoad.markProgress(v, storedBefore, total, true);
 
@@ -234,11 +235,13 @@ public final class FastLoadWorker extends Worker {
         long size = o.optLong("size", 0);
         if (id.isEmpty() || !TranscriptStore.validVersion(version)) continue;
         if (size > FastLoadPolicy.MAX_BYTES) continue;
-        if (Recordings.isRecordedEntry(name, recordedNames)) continue;
+        JSONObject properties = o.optJSONObject("appProperties");
+        String audio = properties == null ? "" : properties.optString("audioId");
+        if (Recordings.recordedAudio(recordedNames, audio)) continue;
         long date = recorded(o);
         out.add(
             new InboxCache.Item(
-                id, name, Transcript.contact(name), "", size, version, date, "", date, ""));
+                id, name, Transcript.contact(name), audio, size, version, date, "", date, ""));
       }
     }
     return out;

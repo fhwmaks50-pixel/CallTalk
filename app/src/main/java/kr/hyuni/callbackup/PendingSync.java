@@ -55,6 +55,7 @@ public final class PendingSync extends Worker {
       synchronized (PendingQueue.class) {
         items = PendingEdits.checked(f);
       }
+      items.removeIf(item -> item.conflict);
       if (items.isEmpty()) return Result.success();
       if (!owner.equals(v.owner())) return Result.success();
       Drive d;
@@ -74,7 +75,7 @@ public final class PendingSync extends Worker {
         try {
           // A previous worker may have stopped after PATCH but before writing the receipt.
           if (!it.sending.isEmpty()) {
-            String remote = d.read(it.id);
+            String remote = DriveTranscripts.readPending(d, it.id);
             synchronized (PendingQueue.class) {
               List<PendingEdits.Item> latest = PendingEdits.checked(f);
               boolean more = PendingEdits.reconcile(latest, it.id, remote);
@@ -85,11 +86,11 @@ public final class PendingSync extends Worker {
           synchronized (PendingQueue.class) {
             List<PendingEdits.Item> snapshot = PendingEdits.checked(f);
             current = PendingEdits.find(snapshot, it.id);
-            if (current == null) continue;
+            if (current == null || current.conflict) continue;
             current.sending = current.text;
             if (!PendingEdits.save(f, snapshot)) return Result.retry();
           }
-          d.replaceText(current.id, current.base, current.sending);
+          DriveTranscripts.writePending(v, d, current);
           synchronized (PendingQueue.class) {
             List<PendingEdits.Item> latest = PendingEdits.checked(f);
             // replaceText verified the actual remote text, including the no-op case.
@@ -99,7 +100,7 @@ public final class PendingSync extends Worker {
           changed = true;
         } catch (Exception e) {
           String m = String.valueOf(e.getMessage());
-          boolean conflict = "conflict".equals(m) || "HTTP 412".equals(m);
+          boolean conflict = "conflict".equals(m) || "HTTP 412".equals(m) || "no validator".equals(m);
           synchronized (PendingQueue.class) {
             List<PendingEdits.Item> latest = PendingEdits.checked(f);
             PendingEdits.Item target = PendingEdits.find(latest, current.id);

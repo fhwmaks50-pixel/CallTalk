@@ -104,10 +104,28 @@ final class LocalAudio {
     if (a == null || b == null) return false;
     String x = a.trim(), y = b.trim();
     if (x.equalsIgnoreCase(y)) return true;
-    return stripExt(x).equalsIgnoreCase(stripExt(y));
+    return Transcript.stem(x).equalsIgnoreCase(Transcript.stem(y));
   }
 
   static String stripExt(String s) {
     return s.replaceFirst("(?i)\\.(m4a|mp3|mp4|aac|amr|wav|ogg|opus|flac|3gp|3ga|awb|mpeg|mpga)$", "");
+  }
+
+  static boolean matches(String wantedId, String ledgerId, String localHash, String remoteHash, String receiptHash) {
+    if (wantedId == null || wantedId.isEmpty() || !TranscriptStore.validVersion(localHash)) return false;
+    if (remoteHash != null && !remoteHash.isEmpty()) return localHash.equalsIgnoreCase(remoteHash);
+    return wantedId.equals(ledgerId) && localHash.equalsIgnoreCase(receiptHash);
+  }
+
+  static File verified(Context c, Vault v, String owner, String audioId, String name, long size, String digest) {
+    if (size <= 0 || owner == null || !owner.equals(v.owner())) return null;
+    File file = find(c, v, name, size);
+    if (file == null) return null;
+    String k = Vault.key(owner, file, file.length(), file.lastModified());
+    android.content.SharedPreferences ledger = v.ledger(k);
+    try {
+      return matches(audioId, ledger.getString("id" + k, ""), Vault.hash(file), digest,
+          ledger.getString("digest" + k, "")) ? file : null;
+    } catch (Exception unavailable) { return null; }
   }
 }

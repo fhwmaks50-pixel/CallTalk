@@ -52,6 +52,8 @@ final class PendingQueue {
     try {
       File f = file(c, owner);
       List<PendingEdits.Item> items = PendingEdits.checked(f);
+      PendingEdits.Item old = PendingEdits.find(items, id);
+      if (old != null && old.conflict) return false;
       items = PendingEdits.put(items, id, base, text);
       return PendingEdits.save(f, items);
     } catch (Exception e) {
@@ -149,5 +151,15 @@ final class PendingQueue {
     } catch (java.io.IOException unreadable) {
       return true;
     }
+  }
+
+  static synchronized boolean resolve(Context c, String owner, PendingEdits.Item snapshot,
+      String remote, boolean keepEdit) {
+    try {
+      if (!owner.equals(currentOwner(c))) return false;
+      File file = file(c, owner);
+      List<PendingEdits.Item> items = PendingEdits.checked(file);
+      return PendingEdits.resolve(items, snapshot, remote, keepEdit) && PendingEdits.save(file, items);
+    } catch (Exception failure) { return false; }
   }
 }

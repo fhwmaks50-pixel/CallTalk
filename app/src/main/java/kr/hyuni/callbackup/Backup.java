@@ -221,12 +221,16 @@ public final class Backup extends Worker {
     return keys;
   }
 
-  static boolean suppressed(Vault v, String k) {
+  static boolean suppressed(Vault v, String k, File file) {
     if (v == null || k == null || k.isEmpty()) return false;
     try {
       synchronized (DELETED_KEYS_LOCK) {
         Set<String> keys = v.p.getStringSet(PREF_DELETED, Collections.emptySet());
-        return keys != null && keys.contains(k);
+        if (keys == null || !keys.contains(k)) return false;
+        String digest = v.ledger(k).getString("deletedDigest" + k, "");
+        if (digest.isEmpty()) return true;
+        try { return digest.equals(Vault.hash(file)); }
+        catch (Exception unreadable) { return true; }
       }
     } catch (Exception e) {
       return false;
@@ -238,6 +242,8 @@ public final class Backup extends Worker {
     try {
       Vault v = new Vault(c);
       String k = Vault.key(owner, f, f.length(), f.lastModified());
+      String deletedDigest = Vault.hash(f);
+      if (!v.ledger(k).edit().putString("deletedDigest" + k, deletedDigest).commit()) return;
       synchronized (DELETED_KEYS_LOCK) {
         Set<String> current = v.p.getStringSet(PREF_DELETED, Collections.emptySet());
         boolean had = current != null && current.contains(k);
@@ -347,7 +353,7 @@ public final class Backup extends Worker {
         if (!permitted()) return Result.success();
         String k = key(f);
         // 사용자가 삭제한 통화(폰 원본이 남아 있어도)는 다시 올리지 않는다.
-        if (suppressed(v, k)) continue;
+        if (suppressed(v, k, f)) continue;
         if (manual == null && v.ledger(k).getBoolean("attemptLimit" + k, false)) continue;
         if (v.ledger(k).contains("partialText" + k)) {
           String partialId = v.ledger(k).getString("partialText" + k, "");
@@ -572,7 +578,7 @@ public final class Backup extends Worker {
     long size = f.length(), time = f.lastModified(), now = System.currentTimeMillis();
     if (size <= 0 || time <= 0 || now - time < 120000 || !same(f, size, time) || !k.equals(key(f)))
       throw new IOException("changed");
-    if (suppressed(v, k) || v.ledger(k).getBoolean("attemptLimit" + k, false)) return;
+    if (suppressed(v, k, f) || v.ledger(k).getBoolean("attemptLimit" + k, false)) return;
     if (!v.voice(f)) {
       v.ledger(k).edit().putLong("retry" + k, now + DAY).putLong("skip" + k, now + DAY).apply();
       if (manual) v.log("음악·영상 제외");

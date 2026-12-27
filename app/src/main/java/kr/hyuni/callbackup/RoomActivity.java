@@ -403,6 +403,7 @@ public final class RoomActivity extends ChatBase {
               if (owner.isEmpty() || !owner.equals(vault.owner())) throw new IOException("login");
               PendingEdits.Item pend = PendingQueue.find(this, owner, id);
               String cached = pend != null && !pend.text.isEmpty() ? pend.text : cachedTranscript();
+              if (cached == null && DriveTranscripts.audioOnlyId(id)) cached = "";
               if (cached == null) {
                 d = new Drive(this);
                 if (!owner.equals(d.owner)) throw new IOException("login");
@@ -422,7 +423,7 @@ public final class RoomActivity extends ChatBase {
                   doc = loadedDoc;
                   totalMs = loadedDoc.lengthMs;
                   loadedTranscript = true;
-                  if (conflicted) toast("Drive 원문이 바뀌어 저장 대기 중인 수정이 있어요 · 대사를 다시 확인해 주세요");
+                  if (conflicted) comparePending(pf);
                   updateBadge();
                   find(query.getText().toString().trim());
                   if (getLastNonConfigurationInstance() instanceof BubbleEdit old) {
@@ -445,7 +446,7 @@ public final class RoomActivity extends ChatBase {
                         page.postDelayed(autoRetranscribe, 350);
                       }
                     } else {
-                      toast(local ? "대화 정리 전이에요 · 다시 정리에서 엔진을 골라 주세요" : "대화 내용이 없어요");
+                      toast(local || DriveTranscripts.audioOnlyId(id) ? "대화 정리 전이에요 · 다시 정리에서 엔진을 골라 주세요" : "대화 내용이 없어요");
                       if (local) {
                         autoRetranscribe =
                             () -> {
@@ -3026,7 +3027,7 @@ public final class RoomActivity extends ChatBase {
   @Override
   protected void onResume() {
     super.onResume();
-    AliasStore.preload(this, this::applyAlias);
+    if (!recording) AliasStore.preload(this, this::applyAlias);
     if (recording) {
       Recorder.addListener(fieldListener);
       syncFieldProgress();
@@ -3344,11 +3345,55 @@ public final class RoomActivity extends ChatBase {
       JSONObject meta = d.meta(audio);
       driveAudioName = meta.optString("name");
       driveAudioSize = meta.optLong("size", -1);
-      File localCopy = LocalAudio.find(this, v, driveAudioName, driveAudioSize);
+      File localCopy = LocalAudio.verified(this, v, owner, audio, driveAudioName, driveAudioSize, meta.optString("sha256Checksum"));
       if (localCopy != null) localPath = localCopy.getAbsolutePath();
       ui(() -> { if (totalMs <= 0 && !ready) probeLength(); });
     } catch (Exception unavailable) {
       ui(() -> { if (drive == null) time.setText("오프라인 · 저장된 대화만 표시"); });
     }
+  }
+
+  private void comparePending(PendingEdits.Item snapshot) {
+    worker.execute(() -> {
+      try {
+        Drive d = new Drive(this);
+        if (!owner.equals(d.owner)) return;
+        String remote = DriveTranscripts.readPending(d, snapshot.id);
+        ui(() -> {
+          if (draft != null || !owner.equals(new Vault(this).owner())) return;
+          TextView content = new TextView(this);
+          content.setPadding(dp(20), dp(12), dp(20), dp(12));
+          content.setTextIsSelectable(true);
+          content.setText("편집 전\n" + snapshot.base + "\n\n내 수정\n" + snapshot.text
+              + "\n\n현재 Drive\n" + remote + "\n\n선택하지 않은 버전은 대화에서 사라집니다.");
+          ScrollView scroll = new ScrollView(this);
+          scroll.addView(content);
+          new AlertDialog.Builder(this).setTitle("동기화 보류 · 두 버전 비교")
+              .setView(scroll).setNeutralButton("나중에", null)
+              .setNegativeButton("Drive 사용", (dialog,n) -> resolvePending(snapshot, remote, false))
+              .setPositiveButton("내 수정 적용", (dialog,n) -> resolvePending(snapshot, remote, true)).show();
+        });
+      } catch (Exception e) { ui(() -> toast("편집 충돌 · 온라인에서 다시 열어 두 버전을 확인해 주세요")); }
+    });
+  }
+
+  private void resolvePending(PendingEdits.Item snapshot, String remote, boolean useEdit) {
+    edits.execute(() -> {
+      if (!PendingQueue.resolve(this, owner, snapshot, remote, useEdit)) {
+        ui(() -> toast("대기 중인 수정이 바뀌었어요 · 다시 확인해 주세요"));
+        return;
+      }
+      String chosen = useEdit ? snapshot.text : remote;
+      EditStamp.bump(this, id);
+      refreshCaches(chosen);
+      if (useEdit) PendingQueue.flush(this, owner);
+      ui(() -> {
+        doc = new Transcript(chosen);
+        updateBadge();
+        find(term);
+        rows.notifyDataSetChanged();
+        setResult(RESULT_OK);
+      });
+    });
   }
 }

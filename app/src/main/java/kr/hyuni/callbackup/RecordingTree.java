@@ -16,7 +16,12 @@ final class RecordingTree {
   }
 
   static boolean candidate(File f) {
-    String n = f.getName().toLowerCase(Locale.ROOT);
+    return f != null && audioName(f.getName());
+  }
+
+  static boolean audioName(String name) {
+    if (name == null) return false;
+    String n = name.toLowerCase(Locale.ROOT);
     return n.matches(
         ".+\\.(m4a|m4b|mp3|amr|amrwb|amr-wb|awb|aac|adts|wav|wave|3ga|3gp|3gp2|3gpp|3gpp2|3g2|mp4|ogg|oga|opus|flac|webm|wma|mpga|mpeg|mp2|mka|caf|aif|aiff|pcm|qcp|silk|evs|ac3|au|snd|weba|mp4a|m4r|m4p|oggopus|sbc|vorbis|alac|m4f|dss|ds2|spx|mkv|mov)");
   }

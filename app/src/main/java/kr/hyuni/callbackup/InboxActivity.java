@@ -663,7 +663,7 @@ public class InboxActivity extends ChatBase {
                 recSelecting = false;
                 recSelectedIds.clear();
                 updateRecSelectionUi();
-                toast(count > 0 ? count + "개 삭제했어요" : "삭제한 녹음이 없어요");
+                if (count < ids.size()) toast("삭제 완료 " + count + "건 · 원본 또는 정리 파일 삭제 실패 " + (ids.size() - count) + "건");
                 refreshRecordings();
               });
         });
@@ -784,12 +784,14 @@ public class InboxActivity extends ChatBase {
                 updateCallSelectionUi();
                 rows.notifyDataSetChanged();
                 status.setText(fullStatus());
-                int failed = targets.size() - done;
-                if (failed == 0) toast(done + "개 삭제했어요");
-                else if (done > 0) toast(done + "개 삭제했어요 · " + failed + "개 실패");
-                else if (partialCount > 0)
-                  toast("대화 정리만 삭제했어요 · 오디오 " + partialCount + "개 실패");
-                else toast("삭제하지 못했어요 · 잠시 뒤 다시 시도해 주세요");
+                int failed = targets.size() - done - partialCount;
+                if (partialCount > 0) {
+                  new AlertDialog.Builder(this).setTitle("오디오 삭제 실패")
+                      .setMessage("삭제 완료 " + done + "건 · 오디오만 남음 " + partialCount
+                          + "건 · 삭제 실패 " + failed + "건\n목록을 새로 불러온 뒤 남은 녹음을 다시 삭제할 수 있어요.")
+                      .setPositiveButton("확인", null).show();
+                  load();
+                } else if (failed > 0) toast(done + "개 삭제했어요 · " + failed + "개 실패");
               });
         });
   }
@@ -1373,6 +1375,7 @@ public class InboxActivity extends ChatBase {
 
   String read(Drive d, Entry e) throws Exception {
     if (LocalStore.isLocal(e.id)) return LocalStore.read(this, e.id);
+    if (DriveTranscripts.audioOnlyId(e.id)) return "";
     if (e.textSize > Drive.MAX_TEXT) throw new IOException("too large");
     if (!TranscriptStore.validVersion(e.version)) {
       if (!FastLoad.networkAllowed(vault)) throw new IOException("wifi");
@@ -2422,7 +2425,7 @@ public class InboxActivity extends ChatBase {
     }
     recTicker.removeCallbacksAndMessages(null);
     if (prefetchJob != null && !pendingAiOnboarding) prefetchJob.cancel(true);
-    if (loaded && !owner.isEmpty()) {
+    if (loaded && !owner.isEmpty() && completeEpoch == epoch) {
       final String who = owner;
       final List<Entry> snapshot = new ArrayList<>(all);
       worker.execute(() -> writeCache(who, snapshot));
@@ -2517,14 +2520,22 @@ public class InboxActivity extends ChatBase {
     Updater.back(this, code);
   }
 
+  private volatile int completeEpoch = -1;
+
   void writeCache(String who, List<Entry> entries) {
+    if (completeEpoch != epoch) return;
+    saveCompletedCache(epoch, who, entries);
+  }
+
+  private void saveCompletedCache(int ticket, String who, List<Entry> entries) {
+    if (ticket != epoch || !who.equals(vault.owner())) return;
     List<InboxCache.Item> items = new ArrayList<>(entries.size());
     for (Entry e : entries) items.add(e.cacheItem());
     InboxCache.save(cacheFile(), who, items);
   }
 
   void scheduleCacheSave(int ticket, String who) {
-    if (ticket != epoch || who == null || who.isEmpty() || saveQueued) return;
+    if (ticket != epoch || completeEpoch != ticket || who == null || who.isEmpty() || saveQueued) return;
     saveQueued = true;
     saver.postDelayed(
         () -> {
@@ -2695,6 +2706,7 @@ public class InboxActivity extends ChatBase {
 
   void load() {
     final int ticket = ++epoch;
+    completeEpoch = -1;
     search++;
     loaded = true;
     owner = vault.owner();
@@ -2778,19 +2790,22 @@ public class InboxActivity extends ChatBase {
         byName.computeIfAbsent(Transcript.stem(n), x -> new ArrayList<>()).add(o.getString("id"));
       } else if (n.toLowerCase(Locale.ROOT).endsWith(".txt")) {
         // 너무 큰 텍스트 파일은 미리보기 다운로드 대상에서 제외해 메모리 부족을 막는다.
-        if (o.optLong("size", 0) <= Drive.MAX_TEXT) texts.add(o);
+        if (o.optLong("size", 0) > 0 && o.optLong("size", 0) <= Drive.MAX_TEXT) texts.add(o);
       }
     }
     List<Entry> out = new ArrayList<>();
+    Set<String> paired = new HashSet<>();
     for (JSONObject t : texts) {
       JSONObject props = t.optJSONObject("appProperties");
       String id =
           Transcript.pair(
               byName.get(Transcript.stem(t.getString("name"))),
               props == null ? "" : props.optString("audioId"));
+      if (props != null && audio.containsKey(props.optString("audioId"))) id = props.optString("audioId");
+      if (!id.isEmpty()) paired.add(id);
       Entry entry = new Entry(t, audio.get(id));
       // 정리 전에 통화녹음으로 잘못 백업된 현장 녹음(recordings.json 색인의 파일 이름과 같음)은 통화 탭에서 숨긴다.
-      if (Recordings.isRecordedEntry(entry.name, recordedNames)) continue;
+      if (Recordings.recordedAudio(recordedNames, entry.audio)) continue;
       InboxCache.Item old = cachedById.get(entry.id);
       // Same modifiedTime as when the summary was saved: reuse it and skip the .txt download.
       if (old != null && InboxCache.reuseSummary(old, entry.version, entry.modified)) {
@@ -2806,6 +2821,22 @@ public class InboxActivity extends ChatBase {
         entry.modified = pend.updatedAt;
       }
       out.add(entry);
+    }
+    for (JSONObject a : audio.values()) {
+      String audioId = a.getString("id");
+      if (a.optLong("size") <= 0 || recordedNames.contains(audioId)) continue;
+      if (paired.contains(audioId) && !pendingById.containsKey(DriveTranscripts.audioOnly(audioId))) continue;
+      JSONObject stub = new JSONObject().put("id", DriveTranscripts.audioOnly(audioId))
+          .put("name", a.getString("name")).put("modifiedTime", a.getString("modifiedTime"));
+      Entry item = new Entry(stub, a);
+      PendingEdits.Item pending = pendingById.get(item.id);
+      item.preview = pending == null ? "전사 전 · 녹음 재생 가능" : Transcript.preview(pending.text, item.name);
+      if (pending != null) {
+        if (pending.conflict) item.preview = "편집 충돌 · 눌러서 두 버전 확인";
+        item.summary = new Transcript(pending.text).summary;
+        item.version = sha(pending.text);
+      }
+      out.add(item);
     }
     return out;
   }
@@ -2823,7 +2854,7 @@ public class InboxActivity extends ChatBase {
       }
       final Drive connection = d;
       final Map<String, PendingEdits.Item> pendingById = PendingQueue.map(this);
-      final Set<String> recordedNames = Recordings.recordedNames(this);
+      final Set<String> recordedNames = Recordings.driveAudioIds(this, who);
       // Make the connection available for previews and body search even while the skeleton
       // stays up and no month has published a list yet.
       ui(
@@ -2835,8 +2866,9 @@ public class InboxActivity extends ChatBase {
       List<Entry> fetched = new ArrayList<>();
       int total = months.size();
       if (total == 0) {
+        if (!InboxSync.replaceCache(ticket, epoch, 0, 0)) return;
+        saveCompletedCache(ticket, who, fetched);
         publish(ticket, connection, new ArrayList<>(fetched), true, 0, 0);
-        writeCache(who, fetched);
         return;
       }
       boolean published = false;
@@ -2859,8 +2891,10 @@ public class InboxActivity extends ChatBase {
                 done, published, hasNew, fetched.isEmpty(), monthsSincePublish);
         if (publishNow) {
           List<Entry> copy = new ArrayList<>(fetched);
-          publish(ticket, connection, copy, done, i + 1, total);
-          writeCache(who, copy);
+          if (InboxSync.replaceCache(ticket, epoch, i + 1, total)) {
+            saveCompletedCache(ticket, who, copy);
+          }
+          if (done || cachedById.isEmpty()) publish(ticket, connection, copy, done, i + 1, total);
           // 목록이 갱신되면 빠른 로딩이 새 전사만 조용히 미리 받도록 한 번 확인한다.
           if (done) FastLoad.kick(vault);
           published = true;
@@ -2902,6 +2936,7 @@ public class InboxActivity extends ChatBase {
             showSkeleton(false);
           }
           if (done) {
+            completeEpoch = ticket;
             finishPullRefresh(true, false);
             startPrefetch(ticket);
           }

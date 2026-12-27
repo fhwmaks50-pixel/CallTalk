@@ -818,8 +818,17 @@ final class Recordings {
     synchronized (INDEX_LOCK) {
       List<JSONObject> items = rawItems(c);
       boolean changed = false;
-      for (JSONObject row : items) {
+      for (Iterator<JSONObject> itr = items.iterator(); itr.hasNext();) {
+        JSONObject row = itr.next();
         File file = new File(row.optString("path"));
+        String id = row.optString("id");
+        if (LocalStore.deleted(c, id) && java.nio.file.Files.notExists(file.toPath())) {
+          if (LocalStore.deleteLocal(c, id, "")) {
+            itr.remove();
+            changed = true;
+          }
+          continue;
+        }
         String sig = LocalStore.signature(file);
         if (sig.isEmpty()) continue;
         String old = row.optString("sourceSignature");
@@ -856,5 +865,27 @@ final class Recordings {
       }
       throw new java.io.IOException("collision");
     }
+  }
+
+  static Set<String> driveAudioIds(Context c, String owner) {
+    Set<String> out = new HashSet<>();
+    Vault v = new Vault(c);
+    if (owner == null || owner.isEmpty() || !owner.equals(v.owner())) return out;
+    for (String path : recordedPaths(c)) {
+      File file = new File(path);
+      if (!file.isFile()) continue;
+      String k = Vault.key(owner, file, file.length(), file.lastModified());
+      android.content.SharedPreferences ledger = v.ledger(k);
+      String id = ledger.getString("id" + k, "");
+      if (id.isEmpty()) continue;
+      try {
+        if (Vault.hash(file).equals(ledger.getString("digest" + k, ""))) out.add(id);
+      } catch (Exception unreadable) { throw new IllegalStateException(unreadable); }
+    }
+    return out;
+  }
+
+  static boolean recordedAudio(Set<String> ids, String id) {
+    return id != null && !id.isEmpty() && ids != null && ids.contains(id);
   }
 }

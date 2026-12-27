@@ -344,4 +344,90 @@ public class MediumRegressionTest {
     assertTrue(BacklogWorker.temporaryFailure(new java.net.SocketTimeoutException()));
     assertFalse(BacklogWorker.temporaryFailure(new IOException("invalid format")));
   }
+
+  @Test public void m11AudioWithoutText() throws Exception {
+    String id = DriveTranscripts.audioOnly("unit");
+    assertEquals("unit", DriveTranscripts.audio(id));
+    assertFalse(LocalStore.isLocal(id));
+    assertEquals(Collections.singletonList("unit"), CallDelete.driveTargets(id, "unit"));
+    assertFalse(DriveTranscripts.audioOnlyId("unit"));
+  }
+
+  @Test public void m12SharedAudioFormats() throws Exception {
+    for (String ext : Arrays.asList("M4B","AMR-WB","aiff","3gpp","m4a","ogg")) {
+      String name = "unit." + ext;
+      assertTrue(RecordingTree.candidate(new File(name)));
+      assertTrue(LocalStore.isAudioName(name));
+      assertEquals("unit", Transcript.stem(name + ".txt"));
+    }
+    assertFalse(LocalStore.isAudioName("unit.txt"));
+  }
+
+  @Test public void m13OnlyMatchedRecording() throws Exception {
+    Set<String> selected = Collections.singleton("audio-a");
+    assertTrue(Recordings.recordedAudio(selected, "audio-a"));
+    assertFalse(Recordings.recordedAudio(selected, "audio-b"));
+    assertFalse(Recordings.recordedAudio(selected, ""));
+  }
+
+  @Test public void m14TextBeforeAudio() throws Exception {
+    List<String> moved = new ArrayList<>();
+    List<String> ids = Arrays.asList("text","audio");
+    assertEquals(CallDelete.DELETED_FAILED, CallDelete.trashInOrder(ids, id -> { moved.add(id); return false; }));
+    assertEquals(Collections.singletonList("text"), moved);
+    assertEquals(CallDelete.DELETED_PARTIAL, CallDelete.trashInOrder(ids, id -> id.equals("text")));
+  }
+
+  @Test public void m15MissingIsUnconfirmed() throws Exception {
+    assertEquals(CallDelete.DELETED_FAILED, CallDelete.trashInOrder(
+        Collections.singletonList("text"), id -> { throw new IOException("HTTP 404"); }));
+    assertEquals(CallDelete.DELETED_FULL, CallDelete.trashInOrder(Collections.singletonList("text"), id -> true));
+  }
+
+  @Test public void m16RequireVerifiedAudio() throws Exception {
+    String hash = Briefing.fingerprint("unit");
+    assertFalse(LocalAudio.matches("a", "b", hash, "", hash));
+    assertFalse(LocalAudio.matches("a", "a", hash, Briefing.fingerprint("other"), hash));
+    assertTrue(LocalAudio.matches("a", "a", hash, "", hash));
+    assertTrue(LocalAudio.matches("a", "", hash, hash, ""));
+  }
+
+  @Test public void m17LocalDeleteRefusesDirectory() throws Exception {
+    File folder = tmp.newFolder();
+    assertFalse(LocalStore.removeOriginal(folder));
+    assertTrue(folder.exists());
+    File audio = tmp.newFile();
+    assertTrue(LocalStore.removeOriginal(audio));
+    assertTrue(LocalStore.removeOriginal(audio));
+  }
+
+  @Test public void m18ConditionalWritesOnly() throws Exception {
+    assertFalse(BubbleEdit.strongTag(null));
+    assertFalse(BubbleEdit.strongTag("W/\"unit\""));
+    assertFalse(BubbleEdit.strongTag("*"));
+    assertTrue(BubbleEdit.strongTag("\"unit\""));
+  }
+
+  @Test public void m19ResolveOnlyComparedRevision() throws Exception {
+    PendingEdits.Item snapshot = new PendingEdits.Item("id","before","local",1);
+    snapshot.conflict = true;
+    List<PendingEdits.Item> items = PendingEdits.decode(PendingEdits.encode(Arrays.asList(snapshot)));
+    items.get(0).text = "newer";
+    assertFalse(PendingEdits.resolve(items, snapshot, "remote", true));
+    items.get(0).text = "local";
+    assertTrue(PendingEdits.resolve(items, snapshot, "remote", true));
+    assertEquals("remote",items.get(0).base);
+    assertEquals("local",items.get(0).text);
+    assertFalse(items.get(0).conflict);
+    items.get(0).conflict = true;
+    assertTrue(PendingEdits.resolve(items,items.get(0),"remote",false));
+    assertTrue(items.isEmpty());
+  }
+
+  @Test public void m20CompleteCacheOnly() throws Exception {
+    assertFalse(InboxSync.replaceCache(1,1,1,2));
+    assertFalse(InboxSync.replaceCache(1,2,2,2));
+    assertTrue(InboxSync.replaceCache(1,1,2,2));
+    assertTrue(InboxSync.replaceCache(1,1,0,0));
+  }
 }

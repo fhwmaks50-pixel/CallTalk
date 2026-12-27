@@ -63,4 +63,8 @@ final class BubbleEdit {
     if (!remote.equals(before)) throw new java.io.IOException("conflict");
     return true;
   }
+
+  static boolean strongTag(String tag) {
+    return tag != null && tag.matches("\"[^\"\\s]+\"");
+  }
 }

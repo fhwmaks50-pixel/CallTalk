@@ -166,7 +166,8 @@ final class Drive {
                     + "?uploadType=media&fields=id")
             .patch(RequestBody.create(MediaType.get("text/plain; charset=utf-8"), next));
     requireDestination(meta(id).getJSONArray("parents").getString(0));
-    if (tag != null && !tag.startsWith("W/")) b.header("If-Match", tag);
+    if (!BubbleEdit.strongTag(tag)) throw new IOException("no validator");
+    b.header("If-Match", tag);
     if (!id.equals(new JSONObject(call(b)).getString("id")) || !next.equals(read(id)))
       throw new IOException("conflict");
   }

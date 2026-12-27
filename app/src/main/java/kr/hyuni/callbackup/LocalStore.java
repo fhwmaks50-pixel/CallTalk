@@ -235,33 +235,7 @@ final class LocalStore {
     }
   }
 
-  static boolean isAudioName(String name) {
-    if (name == null) return false;
-    String lower = name.toLowerCase(Locale.ROOT);
-    int dot = lower.lastIndexOf('.');
-    if (dot < 0) return false;
-    String ext = lower.substring(dot + 1);
-    switch (ext) {
-      case "m4a":
-      case "mp3":
-      case "mp4":
-      case "aac":
-      case "amr":
-      case "wav":
-      case "ogg":
-      case "opus":
-      case "flac":
-      case "3gp":
-      case "3ga":
-      case "webm":
-      case "awb":
-      case "mpeg":
-      case "mpga":
-        return true;
-      default:
-        return false;
-    }
-  }
+  static boolean isAudioName(String name) { return RecordingTree.audioName(name); }
 
   // 폰에 남아 있는 녹음 파일을 대화 목록 항목으로 만든다. 정리본이 있으면 요약을 같이 싣는다.
   // 원본 녹음이 사라졌지만 앱에 정리본(.txt)이 남아 있는 통화도 함께 보여 준다.
@@ -388,22 +362,31 @@ final class LocalStore {
   static synchronized boolean deleteLocal(Context c, String id, String path) {
     if (!isLocal(id)) return false;
     File marker = tombstone(c.getFilesDir(), id);
-    if (!marker.exists() && !saveFile(marker, Long.toString(System.currentTimeMillis()))) return false;
+    boolean prior = marker.exists();
+    if (!prior && !saveFile(marker, Long.toString(System.currentTimeMillis()))) return false;
+    boolean removed = false;
     try {
       if (path != null && !path.isEmpty()) {
         File audio = new File(path);
-        if (!audio.isAbsolute() || !Files.notExists(audio.toPath()) && !(audio.isFile() && audio.delete())) {
-          marker.delete();
+        if (!removeOriginal(audio)) {
+          if (!prior) marker.delete();
           return false;
         }
       }
+      removed = true;
       ContextPending.removeCall(new File(c.getFilesDir(), ContextPending.FILE), id);
       File txt = fileFor(c, id), brief = Briefing.fileFor(c, id);
       if (txt != null) Files.deleteIfExists(txt.toPath());
       if (brief != null) Files.deleteIfExists(brief.toPath());
       return true;
     } catch (Exception failure) {
+      if (!removed && !prior) marker.delete();
       return false;
     }
+  }
+
+  static boolean removeOriginal(File file) {
+    return file != null && file.isAbsolute() &&
+        (Files.notExists(file.toPath()) || (file.isFile() && file.delete()));
   }
 }

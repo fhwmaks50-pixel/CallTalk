@@ -15,13 +15,10 @@ final class Transcript {
   static final String SEPARATOR_LINE = "----------------------------------------";
 
   static String stem(String name) {
-    return name
-        .replaceFirst("(?i)\\.txt$", "")
-        .replaceFirst(
-            "(?i)\\.(m4a|mp3|mp4|aac|amr|wav|ogg|opus|flac|3gp|3ga|webm|awb|mpeg|mpga)$", "");
+    String n = name.replaceFirst("(?i)\\.txt$", "");
+    return RecordingTree.audioName(n) ? n.substring(0, n.lastIndexOf('.')) : n;
   }
 
-  // Leading "통화 ", "통화 녹음 ", "음성 녹음 ", "Call recording " labels shown by the recorder app.
   static final Pattern CALL_PREFIX =
       Pattern.compile(
           "^(?:통화\\s*녹음|음성\\s*녹음|Call[ _-]?recording|통화)[ _-]+", Pattern.CASE_INSENSITIVE);

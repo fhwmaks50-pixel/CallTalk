@@ -89,7 +89,7 @@ public final class BacklogWorker extends Worker {
         if (m.optString("name", "").matches("\\d{4}-\\d{2}")) months.add(m);
       months.sort(Comparator.comparing((JSONObject o) -> o.optString("name", "")).reversed());
       // 현장 녹음 색인(recordings.json)의 파일명은 통화 정리 대상에서 제외한다(혼입·과금 방지).
-      Set<String> recordedNames = Recordings.recordedNames(c);
+      Set<String> recordedNames = Recordings.driveAudioIds(c, d.owner);
 
       int budget = BacklogPolicy.allowedThisRun(BacklogPolicy.remaining(count, cap), BacklogPolicy.MAX_PER_RUN);
       int done = 0;
@@ -107,7 +107,7 @@ public final class BacklogWorker extends Worker {
         for (JSONObject o : audios) {
           String id = o.optString("id", ""), name = o.optString("name", "");
           if (id.isEmpty() || name.isEmpty() || o.optLong("size", 0) <= 0) continue;
-          if (Recordings.isRecordedEntry(name, recordedNames)) continue;
+          if (Recordings.recordedAudio(recordedNames, id)) continue;
           if (Backlog.skipped(v.p, id, now)) continue;
           if (transcripts.match(name, id) != null) continue;
           long when = recorded(o);

@@ -27,7 +27,7 @@ final class CallDelete {
   static List<String> driveTargets(String txtId, String audioId) {
     List<String> out = new ArrayList<>();
     String t = txtId == null ? "" : txtId.trim();
-    if (!t.isEmpty() && !LocalStore.isLocal(t)) out.add(t);
+    if (!t.isEmpty() && !LocalStore.isLocal(t) && !DriveTranscripts.audioOnlyId(t)) out.add(t);
     String a = audioId == null ? "" : audioId.trim();
     // 로컬 모드의 audio 는 Drive id 가 아니라 폰 안의 파일 경로다.
     if (!a.isEmpty() && !LocalStore.isLocal(a) && !a.startsWith("/") && !out.contains(a))
@@ -100,29 +100,43 @@ final class CallDelete {
     if (c == null || txtId == null || txtId.isEmpty()) return DELETED_FAILED;
     if (LocalStore.isLocal(txtId))
       return deleteLocal(c, owner, txtId, audioId, fallbackVersion) ? DELETED_FULL : DELETED_FAILED;
-    if (d == null) return DELETED_FAILED;
+    if (d == null || owner == null || !owner.equals(d.owner)) return DELETED_FAILED;
+    if (DriveTranscripts.audioOnlyId(txtId) && !DriveTranscripts.audio(txtId).equals(audioId))
+      return DELETED_FAILED;
     List<String> targets = driveTargets(txtId, audioId);
     if (targets.isEmpty()) return DELETED_FAILED;
-    boolean txtOk = false, allOk = true;
-    for (int i = 0; i < targets.size(); i++) {
-      String target = targets.get(i);
-      boolean targetOk = false;
+    String digest = "";
+    if (audioId != null && !audioId.isEmpty()) {
       try {
-        targetOk = d.trash(target);
-      } catch (Exception e) {
-        // 이미 휴지통에 있거나 사라진 파일(404)은 삭제된 것으로 본다.
-        targetOk = "HTTP 404".equals(String.valueOf(e.getMessage()));
-      }
-      if (!targetOk) allOk = false;
-      // driveTargets 는 대화 정리본(txtId)을 항상 맨 앞에 둔다.
-      if (i == 0) txtOk = targetOk;
+        org.json.JSONObject audio = d.meta(audioId);
+        if (!audioId.equals(audio.optString("id"))) return DELETED_FAILED;
+        digest = audio.optString("sha256Checksum");
+        audioName = audio.optString("name", audioName);
+        audioSize = audio.optLong("size", audioSize);
+        if (DriveTranscripts.audioOnlyId(txtId) && DriveTranscripts.linked(d, audioId) != null)
+          return DELETED_FAILED;
+      } catch (Exception unavailable) { return DELETED_FAILED; }
     }
-    // 정리본을 지우지 못했으면 아무것도 정리하지 않는다.
-    if (!txtOk) return DELETED_FAILED;
-    // 정리본이 사라졌으면 오디오만 실패한 부분 성공이라도 캐시·재업로드 억제는 반드시 한다.
+    int result = trashInOrder(targets, d::trash);
+    if (result == DELETED_FAILED) return result;
     cleanupCaches(c, owner, txtId, fallbackVersion);
-    suppressReupload(c, owner, audioName, audioSize);
-    return outcome(txtOk, allOk);
+    if (result == DELETED_FULL && audioId != null && !audioId.isEmpty())
+      suppressReupload(c, owner, audioId, audioName, audioSize, digest);
+    return result;
+  }
+
+  interface Trash { boolean move(String id) throws Exception; }
+
+  static int trashInOrder(List<String> targets, Trash trash) {
+    if (targets.isEmpty()) return DELETED_FAILED;
+    int moved = 0;
+    for (String target : targets) {
+      try {
+        if (!trash.move(target)) break;
+        moved++;
+      } catch (Exception unavailable) { break; }
+    }
+    return outcome(moved > 0, moved == targets.size());
   }
 
   static boolean deleteLocal(
@@ -175,13 +189,13 @@ final class CallDelete {
   }
 
   // 폰에 남은 원본이 있으면 백업이 같은 통화를 다시 올리지 않게 보관 표시를 남긴다.
-  static void suppressReupload(Context c, String owner, String audioName, long audioSize) {
+  static void suppressReupload(Context c, String owner, String audioId, String audioName, long audioSize, String digest) {
     if (c == null || audioName == null || audioName.trim().isEmpty()) return;
     String name = audioName.trim();
     if (name.toLowerCase(Locale.ROOT).endsWith(".txt")) name = name.substring(0, name.length() - 4);
     try {
       Vault v = new Vault(c);
-      File local = LocalAudio.find(c, v, name, audioSize > 0 ? audioSize : -1);
+      File local = LocalAudio.verified(c, v, owner, audioId, name, audioSize, digest);
       if (local != null) Backup.suppressReupload(c, owner, local);
     } catch (Exception ignored) {
     }

@@ -22,4 +22,8 @@ final class InboxSync {
     if (!published) return true;
     return hasNew && monthsSincePublish >= PUBLISH_EVERY_MONTHS;
   }
+
+  static boolean replaceCache(int ticket, int epoch, int completed, int total) {
+    return ticket == epoch && completed == total && total >= 0;
+  }
 }
