@@ -132,7 +132,7 @@ final class ContextCorrector {
       if (processed >= maxPerRun) break;
       if (item.id.isEmpty() || item.version.isEmpty()) continue;
       if (LocalStore.isLocal(item.id)) continue;
-      String mark = "v_" + item.version;
+      String mark = PendingQueue.accountTag(owner) + "_v_" + item.id + "_" + item.version;
       if (done.getBoolean(mark, false)) continue;
       File preview = TranscriptStore.find(c.getFilesDir(), c.getCacheDir(), item.version);
       if (preview == null || preview.length() > 180000) continue;
@@ -154,7 +154,7 @@ final class ContextCorrector {
       try {
         if (!owner.equals(v.owner()) || generation != AiGuard.generation(engine)) break;
         changes = ask(v, engine, AiKeys.get(v, engine), system, raw);
-        if (generation != AiGuard.generation(engine)) break;
+        if (!owner.equals(v.owner()) || generation != AiGuard.generation(engine)) break;
       } catch (Exception e) {
         String msg = String.valueOf(e.getMessage());
         if (msg.startsWith("AI ") || msg.matches("Gemini (401|403|429)|HTTP (401|403|429)")) break;
@@ -170,21 +170,23 @@ final class ContextCorrector {
       if (res.changed()) {
         if (PendingQueue.blocksWrite(c, owner, item.id) || EditStamp.get(c, item.id) != startStamp)
           continue;
-        commit(c, v, item, raw, res.text);
+        if (!commit(c, v, owner, item, raw, res.text)) continue;
       }
+      if (!owner.equals(v.owner())) break;
       if (!res.pending.isEmpty()) {
         ContextPending.add(pendingFile(c), item.id, item.title, res.pending, System.currentTimeMillis());
-        notifyPending(c, item);
+        notifyPending(c, item, owner);
       }
     }
     return processed;
   }
 
   // Applies the corrected transcript through the same local cache + Drive sync queue as room edits.
-  static void commit(Context c, Vault v, InboxCache.Item item, String before, String after) {
+  static boolean commit(Context c, Vault v, String owner, InboxCache.Item item, String before, String after) {
     try {
       // 저장 대기열에 먼저 기록한다. 저장에 실패하면 목록 캐시도 바꾸지 않는다.
-      if (!PendingQueue.mark(c, v.owner(), item.id, before, after)) return;
+      if (!owner.equals(v.owner()) || !PendingQueue.mark(c, owner, item.id, before, after)) return false;
+      if (!owner.equals(v.owner())) return false;
       byte[] bytes = after.getBytes(StandardCharsets.UTF_8);
       String version = Vault.hex(MessageDigest.getInstance("SHA-256").digest(bytes));
       // 빠른 로딩 ON이면 영구 저장소(filesDir/transcripts), OFF면 기존 cacheDir에 저장하고,
@@ -193,14 +195,17 @@ final class ContextCorrector {
       Transcript parsed = new Transcript(after);
       InboxCache.update(
           new File(c.getFilesDir(), "inbox_cache.json"),
-          v.owner(),
+          owner,
           item.id,
           version,
           System.currentTimeMillis(),
           parsed.summary,
           Transcript.preview(after, item.name));
-      PendingQueue.flush(c, v.owner());
+      if (!owner.equals(v.owner())) return false;
+      PendingQueue.flush(c, owner);
+      return true;
     } catch (Exception ignored) {
+      return false;
     }
   }
 
@@ -267,6 +272,11 @@ final class ContextCorrector {
   }
 
   static void notifyPending(Context c, InboxCache.Item item) {
+    notifyPending(c, item, new Vault(c).owner());
+  }
+
+  private static void notifyPending(Context c, InboxCache.Item item, String owner) {
+    if (!owner.equals(new Vault(c).owner())) return;
     try {
       NotificationManager nm = c.getSystemService(NotificationManager.class);
       if (nm == null) return;
@@ -282,7 +292,7 @@ final class ContextCorrector {
               .putExtra("title", item.title == null || item.title.isEmpty() ? item.name : item.title)
               .putExtra("date", item.date)
               .putExtra("size", item.size)
-              .putExtra("owner", new Vault(c).owner())
+              .putExtra("owner", owner)
               .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
       PendingIntent pi =
           PendingIntent.getActivity(

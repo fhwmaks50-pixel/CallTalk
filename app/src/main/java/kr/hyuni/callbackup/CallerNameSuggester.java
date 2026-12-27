@@ -64,6 +64,7 @@ final class CallerNameSuggester {
     if (context == null || v == null || rawTitle == null) return new Outcome();
     if (!ContactAliases.isPhoneOnly(rawTitle)) return new Outcome();
     Context c = context.getApplicationContext();
+    String owner = v.owner();
     if (automatic) {
       if (AliasStore.hasAlias(c, rawTitle) || !AliasStore.confirmedUnsaved(c, rawTitle))
         return new Outcome();
@@ -86,7 +87,8 @@ final class CallerNameSuggester {
       String confirmed = PhoneLookup.confirm(v, rawTitle);
       if (!confirmed.isEmpty()) {
         List<String> found = Collections.singletonList(confirmed);
-        AliasStore.cacheSuggestions(c, rawTitle, found);
+        if (!owner.equals(v.owner())) return new Outcome();
+        AliasStore.cacheSuggestions(c, owner, rawTitle, found);
         return new Outcome(found, "");
       }
     }
@@ -110,7 +112,8 @@ final class CallerNameSuggester {
     }
     List<String> res = ContactAliases.parseSuggestions(reply);
     if (res.isEmpty()) return new Outcome(null, "추천할 이름을 찾지 못했어요");
-    AliasStore.cacheSuggestions(c, rawTitle, res);
+    if (!owner.equals(v.owner())) return new Outcome();
+    AliasStore.cacheSuggestions(c, owner, rawTitle, res);
     return new Outcome(res, "");
   }
 }

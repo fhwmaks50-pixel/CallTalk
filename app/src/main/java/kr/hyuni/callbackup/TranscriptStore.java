@@ -8,7 +8,6 @@ import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.HashSet;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 
 // 빠른 로딩(전사 미리 받기)의 영구 전사 저장소 도우미(순수 자바 — 호스트 단위 테스트 대상).
 // - 영구 저장: filesDir/transcripts/preview-<version>
@@ -19,7 +18,7 @@ final class TranscriptStore {
   static final String PREFIX = "preview-";
   // 전사문 한 건의 최대 크기(바이트). 이보다 큰 파일은 메모리 부족을 막기 위해 저장하지 않는다.
   static final long MAX_BYTES = 4_000_000L;
-  private static final ConcurrentHashMap<String, Object> LOCKS = new ConcurrentHashMap<>();
+  private static final FileLocks LOCKS = new FileLocks();
 
   private TranscriptStore() {}
 
@@ -29,7 +28,7 @@ final class TranscriptStore {
 
   // 같은 파일에 대한 write()와 delete()가 같은 락을 쓰도록 경로 기준으로 공유한다.
   static Object lockFor(File file) {
-    return LOCKS.computeIfAbsent(file.getAbsolutePath(), k -> new Object());
+    return LOCKS.forFile(file);
   }
 
   static File dir(File filesDir) {

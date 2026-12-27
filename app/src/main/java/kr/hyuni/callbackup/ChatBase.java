@@ -193,8 +193,7 @@ abstract class ChatBase extends Activity {
         });
   }
 
-  // v1.2.3: 앱 안의 토스트 안내는 모두 없앤다. 호출 흐름은 그대로 두고 표시만 하지 않는다.
-  void toast(String s) {}
+  void toast(String s) { ScreenNotice.show(this, s); }
 
   protected void onDestroy() {
     profiles.close();

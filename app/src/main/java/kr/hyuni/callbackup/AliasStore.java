@@ -56,7 +56,7 @@ final class AliasStore {
     String auto = "";
     List<String> sugg = Collections.emptyList();
     try {
-      String stored = prefs(c).getString(ContactAliases.AI_AUTO_PREFIX + key, "");
+      String stored = aiPrefs(c, new Vault(c).owner()).getString(ContactAliases.AI_AUTO_PREFIX + key, "");
       auto = stored == null ? "" : stored.trim();
     } catch (Exception ignored) {
     }
@@ -94,7 +94,7 @@ final class AliasStore {
     String key = ContactAliases.aliasKey(raw);
     if (key.isEmpty()) return out;
     try {
-      String stored = prefs(c).getString(ContactAliases.SUGGEST_PREFIX + key, "");
+      String stored = aiPrefs(c, new Vault(c).owner()).getString(ContactAliases.SUGGEST_PREFIX + key, "");
       if (stored == null || stored.trim().isEmpty()) return out;
       return ContactAliases.parseSuggestions(stored);
     } catch (Exception e) {
@@ -102,13 +102,13 @@ final class AliasStore {
     }
   }
 
-  static void cacheSuggestions(Context c, String raw, List<String> suggestions) {
+  static void cacheSuggestions(Context c, String owner, String raw, List<String> suggestions) {
     if (c == null) return;
     String key = ContactAliases.aliasKey(raw);
     if (key.isEmpty()) return;
     try {
       List<String> clean = ContactAliases.cleanList(suggestions);
-      SharedPreferences.Editor e = prefs(c).edit();
+      SharedPreferences.Editor e = aiPrefs(c, owner).edit();
       if (clean.isEmpty()) {
         e.remove(ContactAliases.SUGGEST_PREFIX + key)
             .remove(ContactAliases.SUGGEST_AT_PREFIX + key)
@@ -124,42 +124,42 @@ final class AliasStore {
   }
 
   static void clearSuggestions(Context c, String raw) {
-    cacheSuggestions(c, raw, Collections.emptyList());
+    cacheSuggestions(c, new Vault(c).owner(), raw, Collections.emptyList());
   }
 
   // ── Drive _별칭추천.json 자동 로드 메타 ──
 
-  static long recCheckedAt(Context c) {
+  static long recCheckedAt(Context c, String owner) {
     if (c == null) return 0L;
     try {
-      return prefs(c).getLong(ContactAliases.REC_CHECKED_KEY, 0L);
+      return aiPrefs(c, owner).getLong(ContactAliases.REC_CHECKED_KEY, 0L);
     } catch (Exception e) {
       return 0L;
     }
   }
 
-  static String recModified(Context c) {
+  static String recModified(Context c, String owner) {
     if (c == null) return "";
     try {
-      String value = prefs(c).getString(ContactAliases.REC_MODIFIED_KEY, "");
+      String value = aiPrefs(c, owner).getString(ContactAliases.REC_MODIFIED_KEY, "");
       return value == null ? "" : value;
     } catch (Exception e) {
       return "";
     }
   }
 
-  static void markRecChecked(Context c, long when) {
+  static void markRecChecked(Context c, String owner, long when) {
     if (c == null) return;
     try {
-      prefs(c).edit().putLong(ContactAliases.REC_CHECKED_KEY, when).apply();
+      aiPrefs(c, owner).edit().putLong(ContactAliases.REC_CHECKED_KEY, when).apply();
     } catch (Exception ignored) {
     }
   }
 
-  static void markRecSynced(Context c, String modified, long when) {
+  static void markRecSynced(Context c, String owner, String modified, long when) {
     if (c == null) return;
     try {
-      prefs(c)
+      aiPrefs(c, owner)
           .edit()
           .putString(ContactAliases.REC_MODIFIED_KEY, modified == null ? "" : modified)
           .putLong(ContactAliases.REC_CHECKED_KEY, when)
@@ -171,10 +171,10 @@ final class AliasStore {
   // Drive에서 읽은 추천을 sugg:/ai_auto:에 반영한다.
   // - 파일에 있는 번호는 덮어쓰고, 이전 파일에 있었는데 빠진 번호는 지운다.
   // - NewCallPipeline이 새로 캐시한(파일에 없는) 번호는 그대로 둔다.
-  static void applyDriveRecommendations(Context c, Map<String, List<String>> recs) {
+  static void applyDriveRecommendations(Context c, String owner, Map<String, List<String>> recs) {
     if (c == null || recs == null) return;
     try {
-      SharedPreferences p = prefs(c);
+      SharedPreferences p = aiPrefs(c, owner);
       String oldJoined = p.getString(ContactAliases.REC_KEYS_KEY, "");
       Set<String> oldKeys = new HashSet<>();
       if (oldJoined != null && !oldJoined.isEmpty())
@@ -273,5 +273,13 @@ final class AliasStore {
     screen.worker.execute(() -> {
       if (contactNumbers(app) != null) screen.ui(refresh);
     });
+  }
+
+  static String aiStoreName(String owner) {
+    return ContactAliases.PREF_ALIASES + "_ai_" + PendingQueue.accountTag(owner);
+  }
+
+  private static SharedPreferences aiPrefs(Context c, String owner) {
+    return c.getApplicationContext().getSharedPreferences(aiStoreName(owner), 0);
   }
 }

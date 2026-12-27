@@ -488,7 +488,8 @@ final class RecordingShare {
       if (on.length > OPT_AUDIO && on[OPT_AUDIO]) shareAudioFiles(a, Collections.singletonList(ct.target));
       return;
     }
-    final boolean withAudio = on.length > OPT_AUDIO && on[OPT_AUDIO] && ct.hasAudio();
+    final boolean withAudio = on.length > OPT_AUDIO && on[OPT_AUDIO];
+    if (withAudio && !ct.hasAudio()) { shareError(a, "선택한 음성 파일을 읽을 수 없어요"); return; }
     if (!image) {
       final String text =
           composeText(
@@ -508,13 +509,14 @@ final class RecordingShare {
               () -> {
                 List<Uri> uris = new ArrayList<>();
                 if (withAudio) {
-                  Uri u = uriFor(a, new File(ct.target.audioPath));
+                  Uri u = audioUri(a, new File(ct.target.audioPath));
                   if (u != null) uris.add(u);
                 }
                 a.runOnUiThread(
                     () -> {
                       if (a.isFinishing() || a.isDestroyed()) return;
-                      shareUris(a, uris, withAudio ? "*/*" : "text/plain", text);
+                      if (withAudio && uris.isEmpty()) { shareError(a, "음성 파일을 준비할 수 없어요"); return; }
+                    shareUris(a, uris, withAudio ? "*/*" : "text/plain", text);
                     });
               })
           .start();
@@ -529,15 +531,20 @@ final class RecordingShare {
                 if (u != null) uris.add(u);
               }
               if (withAudio) {
-                Uri u = uriFor(a, new File(ct.target.audioPath));
+                Uri u = audioUri(a, new File(ct.target.audioPath));
                 if (u != null) uris.add(u);
               }
               final String mime =
-                  files.isEmpty() ? "audio/mp4" : (withAudio ? "*/*" : "image/png");
+                  withAudio ? "*/*" : "image/png";
               a.runOnUiThread(
                   () -> {
                     if (a.isFinishing() || a.isDestroyed()) return;
-                    shareUris(a, uris, mime, null);
+                    if (!completeImages(files.size(), uris.size(), withAudio)) {
+                    for (File file : files) file.delete();
+                    shareError(a, "이미지 10장 한도를 넘었거나 파일을 준비하지 못했어요. 전체 내용은 텍스트로 공유해 주세요.");
+                    return;
+                  }
+                  shareUris(a, uris, mime, null);
                   });
             })
         .start();
@@ -599,16 +606,18 @@ final class RecordingShare {
                 if (t == null || t.audioPath == null || t.audioPath.isEmpty()) continue;
                 File f = new File(t.audioPath);
                 if (!f.isFile()) continue;
-                Uri u = uriFor(a, f);
+                Uri u = audioUri(a, f);
                 if (u != null) uris.add(u);
               }
               a.runOnUiThread(
                   () -> {
                     if (a.isFinishing() || a.isDestroyed()) return;
-                    if (uris.isEmpty()) {
+                    if (uris.isEmpty() || uris.size() != targets.size()) {
+                      shareError(a, "선택한 음성 파일을 모두 준비하지 못했어요. 저장 공간과 파일 권한을 확인해 주세요.");
                       return;
                     }
-                    shareUris(a, uris, "audio/mp4", null);
+                    String type = targets.size() == 1 ? audioMime(targets.get(0).audioPath) : "audio/*";
+                    shareUris(a, uris, type, null);
                   });
             })
         .start();
@@ -858,32 +867,7 @@ final class RecordingShare {
       }
       if (truncated) break;
     }
-    if (truncated && !pages.isEmpty()) {
-      Page last = pages.get(pages.size() - 1);
-      // 잘렸다는 안내를 마지막 페이지에 남길 자리가 있으면 넣는다.
-      try {
-        StaticLayout note =
-            makeLayout(
-                "내용이 길어 여기까지 담았어요 · 전체 내용은 텍스트로 공유해 주세요",
-                textPaint(noteColor, 26f, false),
-                IMG_W - IMG_PAD * 2,
-                2f);
-        if (last.bottom + 24 + note.getHeight() <= maxY) {
-          Piece np = new Piece();
-          np.kind = 0;
-          np.layout = note;
-          np.height = note.getHeight();
-          Placement pl = new Placement();
-          pl.piece = np;
-          pl.startLine = 0;
-          pl.endLine = note.getLineCount();
-          pl.y = last.bottom + 24;
-          last.places.add(pl);
-          last.bottom = pl.y + note.getHeight();
-        }
-      } catch (Exception ignored) {
-      }
-    }
+    if (truncated) return Collections.emptyList();
     return pages;
   }
 
@@ -979,6 +963,7 @@ final class RecordingShare {
                 IMG_MAX_H,
                 Math.max(pg.bottom + IMG_PAD + IMG_CARD_INSET, contentTop0 + 220));
         Bitmap bmp = Bitmap.createBitmap(IMG_W, pageH, Bitmap.Config.ARGB_8888);
+        try {
         Canvas cv = new Canvas(bmp);
         cv.drawColor(p.bg);
         fill.setColor(p.surface);
@@ -1004,16 +989,70 @@ final class RecordingShare {
             cv.restore();
           }
         }
-        File f = new File(dir, base + (total > 1 ? "_" + (pi + 1) : "") + ".png");
-        try (FileOutputStream fos = new FileOutputStream(f)) {
-          bmp.compress(Bitmap.CompressFormat.PNG, 100, fos);
-        }
-        bmp.recycle();
+        File f = newImage(dir, base, pi + 1);
         out.add(f);
+        try (FileOutputStream fos = new FileOutputStream(f)) {
+          if (!bmp.compress(Bitmap.CompressFormat.PNG, 100, fos)) throw new java.io.IOException();
+        }
+        } finally { bmp.recycle(); }
       }
     } catch (Throwable ignored) {
-      // 예: 메모리 부족. 만든 파일까지라도 돌려준다.
+      for (File f : out) f.delete();
+      out.clear();
     }
     return out;
+  }
+
+  static File newImage(File dir, String base, int page) throws java.io.IOException {
+    return File.createTempFile("img_" + base + "_" + page + "_", ".png", dir);
+  }
+
+  static boolean completeImages(int pages, int uris, boolean audio) {
+    return pages > 0 && pages <= MAX_PAGES && uris == pages + (audio ? 1 : 0);
+  }
+
+  private static void shareError(Activity a, String message) {
+    if (!a.isDestroyed() && !a.isFinishing()) new android.app.AlertDialog.Builder(a)
+        .setTitle("공유하지 않았어요").setMessage(message).setPositiveButton("확인", null).show();
+  }
+
+  static String audioMime(String path) {
+    String ext = path.substring(path.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT);
+    return switch (ext) {
+      case "mp3", "mpga", "mpeg" -> "audio/mpeg";
+      case "mp4", "m4a" -> "audio/mp4";
+      case "wav", "aac", "flac", "ogg", "opus", "amr", "webm", "aiff" -> "audio/" + ext;
+      case "3gp", "3ga" -> "audio/3gpp";
+      case "awb" -> "audio/amr-wb";
+      default -> "audio/*";
+    };
+  }
+
+  static File shareCopy(File source, File dir) throws java.io.IOException {
+    String extension = source.getName().replaceFirst("^.*\\.", "").toLowerCase(Locale.ROOT);
+    if (!extension.matches("[a-z0-9]{1,8}")) extension = "audio";
+    File out = File.createTempFile("audio_", "." + extension, dir);
+    boolean complete = false;
+    try {
+      long bytes = source.length();
+      java.nio.file.Files.copy(source.toPath(), out.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+      if (bytes <= 0 || bytes != out.length() || bytes != source.length()) throw new java.io.IOException();
+      complete = true;
+      return out;
+    } finally { if (!complete) out.delete(); }
+  }
+
+  private static Uri audioUri(Context c, File source) {
+    if (!source.isFile() || !source.canRead() || source.length() == 0) return null;
+    Uri direct = uriFor(c, source);
+    if (direct != null) return direct;
+    try {
+      File dir = shareDir(c);
+      cleanupOld(dir, System.currentTimeMillis());
+      File copy = shareCopy(source, dir);
+      Uri uri = uriFor(c, copy);
+      if (uri == null) copy.delete();
+      return uri;
+    } catch (Exception unavailable) { return null; }
   }
 }

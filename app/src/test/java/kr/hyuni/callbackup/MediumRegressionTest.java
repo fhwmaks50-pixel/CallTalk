@@ -195,4 +195,109 @@ public class MediumRegressionTest {
     assertFalse(RecordingActivity.saveFinished(true, false));
     assertTrue(RecordingActivity.saveFinished(false, false));
   }
+
+  @Test public void m47AccountSuggestions() throws Exception {
+    assertNotEquals(AliasStore.aiStoreName("a"), AliasStore.aiStoreName("b"));
+    assertNotEquals(AliasStore.aiStoreName(""), ContactAliases.PREF_ALIASES);
+    assertEquals(AliasStore.aiStoreName(" A "), AliasStore.aiStoreName("a"));
+  }
+
+  @Test public void m48KeepCorrectionOwner() throws Exception {
+    String src = source("ContextCorrector");
+    assertTrue(src.contains("if (!owner.equals(v.owner()) || !PendingQueue.mark(c, owner,"));
+    assertTrue(src.contains("PendingQueue.flush(c, owner)"));
+    assertFalse(src.contains("PendingQueue.mark(c, v.owner()"));
+  }
+
+  @Test public void m49UniqueShareFiles() throws Exception {
+    File dir = tmp.newFolder();
+    File first = RecordingShare.newImage(dir, "unit", 1);
+    Files.write(first.toPath(), new byte[]{1});
+    assertNotEquals(first, RecordingShare.newImage(dir, "unit", 1));
+    assertEquals(1, first.length());
+  }
+
+  @Test public void m50NeverSharePartialImages() throws Exception {
+    assertFalse(RecordingShare.completeImages(11, 11, false));
+    assertFalse(RecordingShare.completeImages(2, 2, true));
+    assertFalse(RecordingShare.completeImages(0, 1, true));
+    assertTrue(RecordingShare.completeImages(10, 11, true));
+  }
+
+  @Test public void m51ExternalAudio() throws Exception {
+    File file = tmp.newFile("unit.MP3");
+    Files.write(file.toPath(), new byte[]{1,2,3});
+    File copy = RecordingShare.shareCopy(file, tmp.newFolder());
+    assertArrayEquals(Files.readAllBytes(file.toPath()), Files.readAllBytes(copy.toPath()));
+    assertEquals("audio/mpeg", RecordingShare.audioMime(copy.getPath()));
+    assertEquals("audio/wav", RecordingShare.audioMime("unit.wav"));
+  }
+
+  @Test public void m52SamePathNewRecording() throws Exception {
+    File audio = tmp.newFile();
+    Files.write(audio.toPath(), new byte[]{1,1});
+    JSONObject row = new JSONObject().put("sourceSignature", LocalStore.signature(audio));
+    assertTrue(Recordings.sameRecording(row, audio));
+    long at = audio.lastModified();
+    Files.write(audio.toPath(), new byte[]{1,2});
+    audio.setLastModified(at);
+    assertFalse(Recordings.sameRecording(row, audio));
+  }
+
+  @Test public void m53NeverReplaceRecording() throws Exception {
+    File busy = tmp.newFile("busy.m4a");
+    Files.write(busy.toPath(), new byte[]{1});
+    File stage = tmp.newFile();
+    Files.write(stage.toPath(), new byte[]{2});
+    File dest = Recordings.publish(null, stage, busy);
+    assertNotEquals(dest, busy);
+    assertEquals(1, Files.readAllBytes(busy.toPath())[0]);
+    assertEquals(2, Files.readAllBytes(dest.toPath())[0]);
+  }
+
+  @Test public void m54CancelAiOnly() throws Exception {
+    String src = source("InboxActivity");
+    assertTrue(src.contains("dispatcher(aiDispatcher)"));
+    assertTrue(src.contains("aiJob.cancel(true)"));
+    assertTrue(src.contains("aiDispatcher.cancelAll()"));
+    assertFalse(src.contains("AiSearch.HTTP.dispatcher().cancelAll()"));
+  }
+
+  @Test public void m55DriveReadLimit() throws Exception {
+    assertTrue(Search.withinLimit(Drive.MAX_TEXT));
+    assertFalse(Search.withinLimit(Drive.MAX_TEXT + 1));
+    assertFalse(Search.withinLimit(-1));
+  }
+
+  @Test public void m56VisibleFailure() throws Exception {
+    assertTrue(ScreenNotice.important("저장 실패"));
+    assertTrue(ScreenNotice.important("수정을 보류했어요"));
+    assertFalse(ScreenNotice.important("수정했어요"));
+    assertTrue(source("ChatBase").contains("ScreenNotice.show"));
+  }
+
+  @Test public void releaseLiveAndPool() throws Exception {
+    assertTrue(source("Recorder").contains("if (!recording && !finalizing) live = null"));
+    assertTrue(source("InboxActivity").contains("recPool.shutdownNow()"));
+  }
+
+  @Test public void boundedFileLocks() {
+    FileLocks locks = new FileLocks();
+    Set<Object> all = new HashSet<>();
+    for (int n = 0; n < 4096; n++) all.add(locks.forFile(new File("f" + n)));
+    assertTrue(all.size() <= 128);
+    assertSame(locks.forFile(new File("same")), locks.forFile(new File("same")));
+  }
+
+  @Test public void noPollingWhenPaused() throws Exception {
+    assertTrue(source("RoomActivity").contains("!player.isPlaying() || !playbackVisible"));
+  }
+
+  @Test public void rescueLegacyPcm() throws Exception {
+    File cache = tmp.newFolder(), dir = tmp.newFolder();
+    Files.write(new File(cache, "rec_pcm_1.pcm").toPath(), new byte[]{1,2});
+    assertEquals(1, Recorder.collectRecovery(cache, dir));
+    assertTrue(new File(dir, "rec_pcm_1.pcm.pending").isFile());
+    assertEquals(1, Recorder.collectRecovery(cache, dir));
+  }
 }

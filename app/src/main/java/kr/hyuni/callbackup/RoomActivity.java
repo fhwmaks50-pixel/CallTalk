@@ -308,7 +308,7 @@ public final class RoomActivity extends ChatBase {
             "재생 또는 일시정지",
             () -> {
               if (ready && player.isPlaying()) {
-                player.pause();
+                player.pause();                handler.removeCallbacks(tick);
                 play.setText("▶");
               } else start(-1);
             });
@@ -3058,7 +3058,7 @@ public final class RoomActivity extends ChatBase {
   final Runnable tick =
       new Runnable() {
         public void run() {
-          if (!ready) return;
+          if (!ready || player == null || !player.isPlaying() || !playbackVisible) return;
           if (!drag) {
             int pos = player.getCurrentPosition();
             seek.setProgress(pos);
@@ -3108,10 +3108,11 @@ public final class RoomActivity extends ChatBase {
               updateBadge();
             }
             if (autoplay) resumeAudio();
-            tick.run();
+            else display(0);
           });
       player.setOnCompletionListener(
           mp -> {
+            handler.removeCallbacks(tick);
             play.setText("▶");
             pending = 0;
           });
@@ -3151,6 +3152,7 @@ public final class RoomActivity extends ChatBase {
     }
     if (ready && player != null && player.isPlaying() && previewStart == fromMs) {
       player.pause();
+      handler.removeCallbacks(tick);
       play.setText("▶");
       return;
     }
@@ -3164,7 +3166,10 @@ public final class RoomActivity extends ChatBase {
       player.seekTo(Math.min(pending, seek.getMax()), MediaPlayer.SEEK_CLOSEST);
       pending = -1;
     }
+    if (!playbackVisible) return;
     player.start();
+    handler.removeCallbacks(tick);
+    handler.post(tick);
     play.setText("Ⅱ");
   }
 
@@ -3185,10 +3190,20 @@ public final class RoomActivity extends ChatBase {
     }
   }
 
+  private boolean playbackVisible;
+
+  @Override protected void onStart() {
+    super.onStart();
+    playbackVisible = true;
+  }
+
   protected void onStop() {
+    playbackVisible = false;
+    handler.removeCallbacks(tick);
     autoplay = false;
     if (ready && player.isPlaying()) {
       player.pause();
+      handler.removeCallbacks(tick);
       play.setText("▶");
     }
     super.onStop();

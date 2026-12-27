@@ -47,6 +47,17 @@ public class InboxActivity extends ChatBase {
   long badgeBaseline;
   Set<String> badgeSeen = Collections.emptySet();
   volatile int aiTicket;
+  private Future<?> aiJob;
+  private okhttp3.Dispatcher aiDispatcher;
+
+  void cancelAiSearch() {
+    aiTicket++;
+    if (aiJob != null) aiJob.cancel(true);
+    if (aiDispatcher != null) aiDispatcher.cancelAll();
+    aiJob = null;
+    aiDispatcher = null;
+    aiLoading = false;
+  }
   boolean aiLoading, bodyLoading;
   String aiQuery = "";
   final List<AiCard> aiCards = new ArrayList<>();
@@ -2333,7 +2344,7 @@ public class InboxActivity extends ChatBase {
     recListenerOn = true;
     Recorder.syncChunkPreference(this);
     if (!Recorder.isStarting() && !Recorder.isRecording() && !Recorder.isFinalizing()) {
-      int pending = Recorder.recoveryCount(new File(getFilesDir(), "recording-recovery"));
+      int pending = Recorder.collectRecovery(getCacheDir(), new File(getFilesDir(), "recording-recovery"));
       if (pending > 0 && pending != shownRecoveryCount) {
         shownRecoveryCount = pending;
         Recorder.error = "";
@@ -2536,10 +2547,10 @@ public class InboxActivity extends ChatBase {
     if (d == null || isLocalOnly()) return;
     try {
       long now = System.currentTimeMillis();
-      if (!AliasRecommendations.dueForCheck(now, AliasStore.recCheckedAt(this))) return;
+      if (!AliasRecommendations.dueForCheck(now, AliasStore.recCheckedAt(this, d.owner))) return;
       String root = d.folder("root", Drive.ROOT, false);
       if (root == null) {
-        AliasStore.markRecChecked(this, now);
+        AliasStore.markRecChecked(this, d.owner, now);
         return;
       }
       List<JSONObject> found =
@@ -2548,7 +2559,7 @@ public class InboxActivity extends ChatBase {
               "name=" + Drive.quote(AliasRecommendations.FILE_NAME)
                   + " and mimeType!='" + Drive.DIR + "'");
       if (found == null || found.isEmpty()) {
-        AliasStore.markRecChecked(this, now);
+        AliasStore.markRecChecked(this, d.owner, now);
         return;
       }
       JSONObject file = found.get(0);
@@ -2557,19 +2568,19 @@ public class InboxActivity extends ChatBase {
           file = f;
       }
       String remoteModified = file.optString("modifiedTime", "");
-      if (!AliasRecommendations.needsApply(remoteModified, AliasStore.recModified(this))) {
-        AliasStore.markRecChecked(this, now);
+      if (!AliasRecommendations.needsApply(remoteModified, AliasStore.recModified(this, d.owner))) {
+        AliasStore.markRecChecked(this, d.owner, now);
         return;
       }
       String json = d.readLimited(file.getString("id"), AliasRecommendations.MAX_BYTES);
       Map<String, List<String>> recs = AliasRecommendations.parse(json);
       if (recs.isEmpty()) {
         // 빈 파일·깨진 JSON이면 지금까지의 추천을 지우지 않고 다음 확인 때 다시 시도한다.
-        AliasStore.markRecChecked(this, now);
+        AliasStore.markRecChecked(this, d.owner, now);
         return;
       }
-      AliasStore.applyDriveRecommendations(this, recs);
-      AliasStore.markRecSynced(this, remoteModified, now);
+      AliasStore.applyDriveRecommendations(this, d.owner, recs);
+      AliasStore.markRecSynced(this, d.owner, remoteModified, now);
       if (ticket != epoch) return;
       ui(
           () -> {
@@ -2968,8 +2979,7 @@ public class InboxActivity extends ChatBase {
     final String keyword = pq.term;
     partnerFilter = partner;
     if (!AiSearch.queryKey(keyword, partner).equals(aiQuery)) {
-      aiTicket++;
-      aiLoading = false;
+      cancelAiSearch();
       aiQuery = "";
       aiCards.clear();
       if (aiPanel != null) aiPanel.removeAllViews();
@@ -3131,7 +3141,9 @@ public class InboxActivity extends ChatBase {
     final List<Entry> snapshot = new ArrayList<>(all);
     final String asked = keyword;
     updateSearchSkeleton();
-    aiPool.execute(
+    aiDispatcher = new okhttp3.Dispatcher();
+    okhttp3.OkHttpClient searchHttp = AiSearch.HTTP.newBuilder().dispatcher(aiDispatcher).build();
+    aiJob = aiPool.submit(
         () -> {
           try {
             // 전송 직전 한 번 더 확인한다(설정이 바뀌었거나 로컬 모드가 됐으면 보내지 않음).
@@ -3146,7 +3158,7 @@ public class InboxActivity extends ChatBase {
             String keyStr = AiKeys.get(vault, engine);
             List<AiSearch.Picked> picked =
                 candidates.isEmpty() ? Collections.emptyList() :
-                    AiSearch.search(AiGuard.client(AiSearch.HTTP, vault, engine, keyStr, false,
+                    AiSearch.search(AiGuard.client(searchHttp, vault, engine, keyStr, false,
                         () -> ticket == aiTicket && generation == AiGuard.generation(engine)),
                         engine, keyStr, cfg, asked, candidates);
             Map<String, AiSearch.Candidate> byRef = new HashMap<>();
@@ -3197,6 +3209,7 @@ public class InboxActivity extends ChatBase {
     Map<String, String> snippets = new HashMap<>();
     List<Entry> pool = new ArrayList<>();
     for (Entry e : snapshot) {
+      if (Thread.currentThread().isInterrupted()) return Collections.emptyList();
       String summary = AiSearch.matchingText(e.summary, words);
       String snippet = dialogue ? buildSnippet(e, cachedText(e), words) : "";
       if (summary.isEmpty() && snippet.isEmpty()) continue;
@@ -3379,7 +3392,7 @@ public class InboxActivity extends ChatBase {
   protected void onDestroy() {
     epoch++;
     search++;
-    aiTicket++;
+    cancelAiSearch();
     timer.removeCallbacksAndMessages(null);
     saver.removeCallbacksAndMessages(null);
     recTicker.removeCallbacksAndMessages(null);
@@ -3394,6 +3407,7 @@ public class InboxActivity extends ChatBase {
     previews.shutdownNow();
     searchPool.shutdownNow();
     aiPool.shutdownNow();
+    recPool.shutdownNow();
     prefetchPool.shutdownNow();
     aliasPool.shutdownNow();
     super.onDestroy();

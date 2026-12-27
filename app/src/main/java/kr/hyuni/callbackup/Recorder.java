@@ -641,12 +641,12 @@ public final class Recorder extends Service {
         complete = true;
         return;
       }
-      if (out == null || out.exists()) throw new IOException();
+      if (out == null) throw new IOException();
       staging = File.createTempFile(".recording-", ".tmp", out.getParentFile());
       if (!encodePcmToM4a(pcm, staging)
-          || !verifiedLength(totalSamples, pcm.length(), playableDuration(staging))
-          || !Recordings.reserve(this, out)) throw new IOException();
-      java.nio.file.Files.move(staging.toPath(), out.toPath());
+          || !verifiedLength(totalSamples, pcm.length(), playableDuration(staging))) throw new IOException();
+      out = Recordings.publish(this, staging, out);
+      currentPath = out.getAbsolutePath();
       localOnly |= NewCallPipeline.isLocalOnly(new Vault(this));
       String id = Recordings.add(this, out, startedAt, durationMs, false, localOnly);
       if (id.isEmpty()) throw new IOException();
@@ -917,7 +917,10 @@ public final class Recorder extends Service {
     } catch (Exception ignored) {
     }
     handler.removeCallbacks(ticker);
-    if (running.get() == this) running.clear();
+    if (running.get() == this) {
+      if (!recording && !finalizing) live = null;
+      running.clear();
+    }
     super.onDestroy();
   }
 
@@ -939,5 +942,27 @@ public final class Recorder extends Service {
   static int recoveryCount(File dir) {
     File[] pending = dir.listFiles((d, name) -> name.endsWith(".pcm") && new File(d, name).length() > 0);
     return pending == null ? 0 : pending.length;
+  }
+
+  static synchronized int collectRecovery(File cache, File dir) {
+    if (!dir.isDirectory() && !dir.mkdirs()) return 0;
+    File[] legacy = cache.listFiles((d,n) -> n.matches("rec_pcm_[0-9]+\\.pcm"));
+    if (legacy != null) for (File file : legacy) {
+      if (file.length() == 0) { file.delete(); continue; }
+      try {
+        File dest = new File(dir, file.getName());
+        if (dest.exists()) dest = File.createTempFile("rec_pcm_", ".pcm", dir);
+        if (!file.renameTo(dest)) continue;
+        LocalStore.saveFile(new File(dir, dest.getName() + ".pending"),
+            dest.lastModified() + "\n" + SAMPLE_RATE + "\nmono-s16le\n" + dest.getName());
+      } catch (Exception ignored) {}
+    }
+    File[] markers = dir.listFiles((d,n) -> n.matches("rec_pcm_[0-9]+\\.pcm\\.pending"));
+    if (markers != null) for (File marker : markers) {
+      if (System.currentTimeMillis() - marker.lastModified() < 86400000L) continue;
+      File pcm = new File(dir, marker.getName().replace(".pending", ""));
+      if (java.nio.file.Files.notExists(pcm.toPath())) marker.delete();
+    }
+    return recoveryCount(dir);
   }
 }

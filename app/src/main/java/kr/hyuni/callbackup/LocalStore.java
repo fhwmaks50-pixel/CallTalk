@@ -15,7 +15,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 
 // 백업 없이 로컬로만 쓸 때 앱 내부 저장소에 대화 정리본(.txt)을 보관한다.
 // Drive와 같은 형식('요약:' + '----' + '[MM:SS] 화자:')을 쓰고, id는 녹음 파일 경로로 만든다.
@@ -23,7 +22,7 @@ final class LocalStore {
   static final String PREFIX = "local:";
 
   // 같은 파일에 대한 저장은 한 번에 하나씩만 진행한다(읽기-쓰기 경합 방지).
-  private static final ConcurrentHashMap<String, Object> LOCKS = new ConcurrentHashMap<>();
+  private static final FileLocks LOCKS = new FileLocks();
 
   static boolean isLocal(String id) {
     return id != null && id.startsWith(PREFIX);
@@ -57,9 +56,10 @@ final class LocalStore {
     try (java.io.FileInputStream in = new java.io.FileInputStream(f)) {
       byte[] buf = new byte[65536];
       int n = 0;
-      try {
-        n = in.read(buf);
-      } catch (IOException ignored) {
+      while (n < buf.length) {
+        int got = in.read(buf, n, buf.length - n);
+        if (got == -1) break;
+        n += got;
       }
       byte[] head = java.util.Arrays.copyOf(buf, Math.max(0, n));
       String h = hex(MessageDigest.getInstance("SHA-256").digest(head));
@@ -102,7 +102,7 @@ final class LocalStore {
   static synchronized boolean saveMeta(Context c, java.util.Map<String, String> meta) {
     if (c == null || meta == null) return false;
     File f = new File(c.getFilesDir(), "local_meta.json");
-    Object lock = LOCKS.computeIfAbsent(f.getAbsolutePath(), k -> new Object());
+    Object lock = LOCKS.forFile(f);
     synchronized (lock) {
       File tmp = null;
       try {
@@ -178,7 +178,7 @@ final class LocalStore {
   // 동시에 여러 저장이 들어와도 서로의 임시 파일이나 결과를 덮어쓰지 않는다.
   static boolean saveFile(File f, String raw) {
     if (f == null) return false;
-    Object lock = LOCKS.computeIfAbsent(f.getAbsolutePath(), k -> new Object());
+    Object lock = LOCKS.forFile(f);
     synchronized (lock) {
       return writeLocked(f, raw);
     }
@@ -220,7 +220,7 @@ final class LocalStore {
 
   static synchronized boolean saveIfUnchanged(File f, File marker, String expectedRaw, String nextRaw) {
     if (f == null || !Files.notExists(marker.toPath())) return false;
-    Object lock = LOCKS.computeIfAbsent(f.getAbsolutePath(), k -> new Object());
+    Object lock = LOCKS.forFile(f);
     synchronized (lock) {
       String current = "";
       if (f.isFile()) {

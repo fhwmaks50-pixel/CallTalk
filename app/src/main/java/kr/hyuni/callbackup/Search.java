@@ -30,8 +30,9 @@ final class Search {
           found.put(r.getString("id"), r);
       for (JSONObject r : found.values()) {
         if (Thread.currentThread().isInterrupted()) return;
+        try {
         String name = r.getString("name");
-        if (!name.endsWith(".txt") || r.optLong("size") > 8000000) continue;
+        if (!name.endsWith(".txt") || !withinLimit(r.optLong("size"))) continue;
         String title = name.substring(0, name.length() - 4);
         JSONObject a = r.optJSONObject("appProperties");
         String id = a == null ? "" : a.optString("audioId");
@@ -49,7 +50,13 @@ final class Search {
         String url =
             id.matches("[a-zA-Z0-9_-]+") ? "https://drive.google.com/file/d/" + id + "/view" : "";
         if (!result.accept(new Hit(r.getString("id"), date, title, d.read(r.getString("id")), url))) return;
+        } catch (Exception unreadable) {
+          if (Thread.currentThread().isInterrupted()) return;
+          String message = unreadable.getMessage();
+          if (FastLoadPolicy.authError(message) || Continuous.transientError(unreadable)) throw unreadable;
+        }
       }
     }
   }
+  static boolean withinLimit(long bytes) { return bytes >= 0 && bytes <= Drive.MAX_TEXT; }
 }

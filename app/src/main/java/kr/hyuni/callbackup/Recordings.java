@@ -292,17 +292,21 @@ final class Recordings {
     if (c == null || file == null || !file.isFile()) return "";
     synchronized (INDEX_LOCK) {
       if (!file.isFile() || !reserve(c, file)) return "";
-      String id = LocalStore.freshId(c, file, LocalStore.idFor(file));
+      String sig = LocalStore.signature(file);
+      if (sig.isEmpty()) return "";
+      String id = LocalStore.freshId(c, file, LocalStore.versionedId(file, sig));
       List<JSONObject> items;
       try { items = checkedItems(indexFile(c)); }
       catch (IllegalStateException unreadable) { return ""; }
       for (int i = items.size() - 1; i >= 0; i--)
-        if (id.equals(items.get(i).optString("id", ""))) items.remove(i);
+        if (id.equals(items.get(i).optString("id", "")) ||
+            canonicalPath(file.getPath()).equals(canonicalPath(items.get(i).optString("path")))) items.remove(i);
       try {
         JSONObject o =
             new JSONObject()
                 .put("id", id)
                 .put("path", file.getAbsolutePath())
+                .put("sourceSignature", sig)
                 .put("name", file.getName())
                 .put("startedAt", startedAt)
                 .put("durationMs", Math.max(0, durationMs));
@@ -705,6 +709,8 @@ final class Recordings {
         JSONObject o = it.next();
         String id = o.optString("id"), path = o.optString("path");
         if (!ids.contains(id) || isProtected(path, active)) continue;
+        File audio = new File(path);
+        if (audio.exists() && !sameRecording(o, audio)) continue;
         if (!LocalStore.deleteLocal(c, id, path)) continue;
         it.remove();
         removed++;
@@ -766,7 +772,7 @@ final class Recordings {
     List<Item> out = new ArrayList<>();
     if (c == null) return out;
     long now = System.currentTimeMillis();
-    List<JSONObject> items = rawItems(c);
+    List<JSONObject> items = verifiedItems(c);
     for (JSONObject o : items) {
       String path = o.optString("path", "");
       File f = new File(path);
@@ -801,5 +807,54 @@ final class Recordings {
     }
     out.sort(Comparator.comparingLong((Item it) -> it.startedAt).reversed());
     return out;
+  }
+
+  static boolean sameRecording(JSONObject row, File audio) {
+    String expected = row.optString("sourceSignature");
+    return !expected.isEmpty() && expected.equals(LocalStore.signature(audio));
+  }
+
+  private static List<JSONObject> verifiedItems(Context c) {
+    synchronized (INDEX_LOCK) {
+      List<JSONObject> items = rawItems(c);
+      boolean changed = false;
+      for (JSONObject row : items) {
+        File file = new File(row.optString("path"));
+        String sig = LocalStore.signature(file);
+        if (sig.isEmpty()) continue;
+        String old = row.optString("sourceSignature");
+        if (old.equals(sig)) continue;
+        try {
+          if (!old.isEmpty()) {
+            row.put("id", LocalStore.freshId(c, file, LocalStore.versionedId(file, sig)))
+                .put("durationMs", durationOf(file)).put("startedAt", file.lastModified())
+                .put("localOnly", true);
+            row.remove("title");
+          }
+          row.put("sourceSignature", sig);
+          changed = true;
+        } catch (Exception failure) { return Collections.emptyList(); }
+      }
+      if (changed && !writeItems(c, items)) return Collections.emptyList();
+      return items;
+    }
+  }
+
+  static File publish(Context c, File staging, File requested) throws java.io.IOException {
+    synchronized (INDEX_LOCK) {
+      for (int n = 0; n < 1000; n++) {
+        File dest = n == 0 ? requested : new File(requested.getParentFile(),
+            stemOf(requested.getName()) + "_" + n + EXT);
+        if (dest.exists()) continue;
+        if (c != null && !reserve(c, dest)) throw new java.io.IOException("reserve");
+        try {
+          java.nio.file.Files.move(staging.toPath(), dest.toPath());
+          return dest;
+        } catch (java.nio.file.FileAlreadyExistsException collision) {
+          if (c != null) reservation(c, dest).delete();
+        }
+      }
+      throw new java.io.IOException("collision");
+    }
   }
 }
