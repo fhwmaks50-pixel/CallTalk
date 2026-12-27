@@ -21,4 +21,10 @@ final class ShareCheck {
     }
     return false;
   }
+
+  static boolean isOwn(JSONObject permission, String account) {
+    return account != null && !account.isEmpty() && "user".equals(permission.optString("type"))
+        && account.equalsIgnoreCase(permission.optString("emailAddress"))
+        && !permission.optString("role").isEmpty();
+  }
 }

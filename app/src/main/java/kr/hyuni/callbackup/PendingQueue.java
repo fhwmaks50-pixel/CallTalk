@@ -51,7 +51,7 @@ final class PendingQueue {
     if (c == null || id == null || id.isEmpty()) return false;
     try {
       File f = file(c, owner);
-      List<PendingEdits.Item> items = PendingEdits.load(f);
+      List<PendingEdits.Item> items = PendingEdits.checked(f);
       items = PendingEdits.put(items, id, base, text);
       return PendingEdits.save(f, items);
     } catch (Exception e) {
@@ -82,7 +82,7 @@ final class PendingQueue {
     if (c == null || id == null || id.isEmpty()) return false;
     try {
       File f = file(c, owner);
-      List<PendingEdits.Item> items = PendingEdits.load(f);
+      List<PendingEdits.Item> items = PendingEdits.checked(f);
       List<PendingEdits.Item> kept = new ArrayList<>();
       boolean removed = false;
       for (PendingEdits.Item item : items) {
@@ -115,11 +115,12 @@ final class PendingQueue {
   }
 
   static synchronized boolean empty(Context c) {
-    return PendingEdits.load(file(c)).isEmpty();
+    return empty(c, currentOwner(c));
   }
 
   static synchronized boolean empty(Context c, String owner) {
-    return PendingEdits.load(file(c, owner)).isEmpty();
+    try { return PendingEdits.checked(file(c, owner)).isEmpty(); }
+    catch (java.io.IOException unreadable) { return false; }
   }
 
   // Starts the background upload only when something is waiting; safe to call on every pause.
@@ -138,6 +139,15 @@ final class PendingQueue {
       if (empty(c, owner)) return;
       PendingSync.enqueue(c.getApplicationContext());
     } catch (Exception ignored) {
+    }
+  }
+
+  // 읽지 못한 대기열에도 미동기화 편집이 있을 수 있다. 자동 덮어쓰기를 차단한다.
+  static synchronized boolean blocksWrite(Context c, String owner, String id) {
+    try {
+      return PendingEdits.find(PendingEdits.checked(file(c, owner)), id) != null;
+    } catch (java.io.IOException unreadable) {
+      return true;
     }
   }
 }

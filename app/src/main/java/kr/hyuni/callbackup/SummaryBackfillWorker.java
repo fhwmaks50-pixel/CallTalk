@@ -97,8 +97,7 @@ public final class SummaryBackfillWorker extends Worker {
         SummaryBackfillPolicy.pickEngine(
             AiKeys.priority(v.p), AiKeys.enabledSet(v.p), AiKeys.available(v));
     if (engine.isEmpty() || !AiKeys.ready(v, engine)) return Result.success();
-    String secret = AiKeys.get(v, engine);
-    if (secret.isEmpty()) return Result.success();
+    long generation = AiGuard.generation(engine);
     if (!AiGuard.autoTranscribeAllowed(
         false, v.online(), engine, AiKeys.on(v.p, engine), AiKeys.has(v, engine)))
       return Result.success();
@@ -119,6 +118,7 @@ public final class SummaryBackfillWorker extends Worker {
 
       List<TxtFile> txts = new ArrayList<>();
       for (JSONObject month : months) {
+        if (!shareAllowed(d, month.getString("id"))) continue;
         if (!stillActive()) return Result.success();
         for (JSONObject o : d.list(month.getString("id"), "")) {
           if (Drive.DIR.equals(o.optString("mimeType", ""))) continue;
@@ -165,7 +165,7 @@ public final class SummaryBackfillWorker extends Worker {
           continue;
         }
         lastNewSignature = null;
-        String outcome = processOne(d, t, engine, secret, today);
+        String outcome = processOne(d, t, engine, generation, today);
         if ("stop".equals(outcome)) {
           SummaryBackfill.appendSeen(c, learned);
           return Result.success();
@@ -192,24 +192,18 @@ public final class SummaryBackfillWorker extends Worker {
     }
   }
 
-  // 백업 작업자와 같은 공유 폴더 안전장치(v2.9 ShareCheck, 24시간 캐시).
+  // 백업 작업자와 같은 공유 폴더 안전장치(v2.9 ShareCheck, 계정과 폴더별로 매번 확인).
   boolean shareAllowed(Drive d, String rootId) throws Exception {
-    if (v.p.getBoolean("allowSharedBackup", false)) return true;
-    long now = System.currentTimeMillis(), audited = v.p.getLong("shareAuditAt", 0);
-    boolean freshAudit = now - audited < DAY && audited <= now;
-    boolean shared = freshAudit ? v.p.getBoolean("shareShared", false) : d.sharedWithOthers(rootId);
-    if (!freshAudit)
-      v.p.edit().putLong("shareAuditAt", now).putBoolean("shareShared", shared).apply();
-    return !shared;
+    return d.shareAllowed(rootId);
   }
 
   // 항목 하나 처리.
   // "done"(요약 채움) / "valid"(이미 유효) / "skip"(오류로 하루 건너뜀) / "retry"(변경 겹침) / "stop"(429·401).
-  String processOne(Drive d, TxtFile t, String engine, String secret, String today) {
+  String processOne(Drive d, TxtFile t, String engine, long generation, String today) {
     String owner = v.owner();
     try {
       if (!stillActive()) return "stop";
-      if (PendingQueue.find(c, owner, t.id) != null) return "retry";
+      if (PendingQueue.blocksWrite(c, owner, t.id)) return "retry";
       long stamp = EditStamp.get(c, t.id);
       String raw = d.read(t.id);
       if (!stillActive()) return "stop";
@@ -220,7 +214,11 @@ public final class SummaryBackfillWorker extends Worker {
       String system = SummaryBackfillPolicy.systemPrompt(PromptStore.get(c));
       String reply;
       try {
-        reply = SummaryBackfill.ask(engine, secret, system, transcript);
+        String secret = AiKeys.get(v, engine);
+        if (!stillActive() || generation != AiGuard.generation(engine)
+            || !AiGuard.current(v, engine, secret, false)) return "stop";
+        reply = SummaryBackfill.ask(v, engine, secret, system, transcript);
+        if (generation != AiGuard.generation(engine)) return "stop";
       } catch (Exception e) {
         String kind = SummaryBackfillPolicy.stopOnError(String.valueOf(e.getMessage()));
         if (!kind.isEmpty()) {
@@ -238,7 +236,7 @@ public final class SummaryBackfillWorker extends Worker {
 
       // 응답을 기다리는 동안 사용자가 이 파일을 직접 고쳤으면 덮어쓰지 않는다.
       if (SummaryBackfillPolicy.skipForLocalEdit(
-          PendingQueue.find(c, owner, t.id) != null, stamp, EditStamp.get(c, t.id)))
+          PendingQueue.blocksWrite(c, owner, t.id), stamp, EditStamp.get(c, t.id)))
         return "retry";
       if (!AiKeys.ready(v, engine)) return "stop";
       if (!AiGuard.autoTranscribeAllowed(
@@ -251,7 +249,7 @@ public final class SummaryBackfillWorker extends Worker {
       // 업로드 직전에 Drive 원문을 다시 읽어 그 사이 바뀌지 않았는지 확인한다.
       String latest = d.read(t.id);
       if (SummaryBackfillPolicy.skipForLocalEdit(
-          PendingQueue.find(c, owner, t.id) != null, stamp, EditStamp.get(c, t.id)))
+          PendingQueue.blocksWrite(c, owner, t.id), stamp, EditStamp.get(c, t.id)))
         return "retry";
       if (!latest.equals(raw)) return "retry";
       if (!SummaryBackfillPolicy.needsSummary(latest)) return "valid";

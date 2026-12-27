@@ -329,16 +329,7 @@ public final class Backup extends Worker {
         stage = "백업 폴더 공유 확인";
         String rootId = drive.folder("root", Drive.ROOT, false);
         if (rootId != null) {
-          long nowShare = System.currentTimeMillis();
-          long audited = p.getLong("shareAuditAt", 0);
-          boolean shared =
-              nowShare - audited < DAY && audited <= nowShare
-                  ? p.getBoolean("shareShared", false)
-                  : drive.sharedWithOthers(rootId);
-          if (nowShare - audited >= DAY || audited > nowShare) {
-            p.edit().putLong("shareAuditAt", nowShare).putBoolean("shareShared", shared).apply();
-          }
-          if (shared) {
+          if (!drive.shareAllowed(rootId)) {
             String msg = "백업 폴더가 다른 사람과 공유되어 있어요 · 공유를 해제하거나 환경 설정에서 허용해 주세요";
             progress(msg);
             v.log(msg);
@@ -356,8 +347,8 @@ public final class Backup extends Worker {
         String k = key(f);
         // 사용자가 삭제한 통화(폰 원본이 남아 있어도)는 다시 올리지 않는다.
         if (suppressed(v, k)) continue;
-        // AI 엔진이 모두 꺼져 있거나 키가 없으면 남아 있던 원본 보류를 풀고 사유를 남긴다.
-        if (v.ledger(k).getBoolean("hold" + k, false) && AiKeys.firstReady(v).isEmpty()) {
+        // 사용자가 전사를 끈 경우에만 기존 보류를 해제한다. 키 읽기 실패는 일시 중단이다.
+        if (v.ledger(k).getBoolean("hold" + k, false) && !transcriptionConfigured()) {
           releaseHold(k, "엔진 꺼짐");
         }
         if (manual != null) {
@@ -368,8 +359,9 @@ public final class Backup extends Worker {
         long since = v.ledger(k).getLong("ok" + k, 0);
         boolean known = v.ledger(k).contains("digest" + k) && since > 0;
         boolean pendingAuto =
-            !AiKeys.firstReady(v).isEmpty()
-                && (v.ledger(k).contains("gemPending" + k)
+            !AiKeys.firstReady(v).isEmpty() && aiStop(p, Vault.today()).isEmpty()
+                && (v.ledger(k).getBoolean("hold" + k, false)
+                    || v.ledger(k).contains("gemPending" + k)
                     || v.ledger(k).contains("autoPending" + k));
         if (known && !pendingAuto && !due(f, since, k) && v.ledger(k).getLong("audit" + k, 0) > now)
           continue;
@@ -562,6 +554,7 @@ public final class Backup extends Worker {
 
   boolean due(File f, long since, String k) {
     return !v.ledger(k).getBoolean("hold" + k, false)
+        && !v.ledger(k).contains("autoPending" + k) && !v.ledger(k).contains("gemPending" + k)
         && Rules.due(policy(f), days(f), since, System.currentTimeMillis());
   }
 
@@ -590,6 +583,7 @@ public final class Backup extends Worker {
     if (root == null) root = drive.folder("root", Drive.ROOT, true);
     if (!months.containsKey(month)) months.put(month, drive.folder(root, month, true));
     String parent = months.get(month);
+    if (!drive.shareAllowed(parent)) throw new IOException("shared");
     String name = f.getName();
     List<Archive.Remote> matches = new ArrayList<>();
     List<Archive.Remote> indexed = candidates(parent, name);
@@ -635,10 +629,12 @@ public final class Backup extends Worker {
     // 3초 미만·환각 의심으로 건너뛴 파일은 24시간 뒤 재확인에서도 자동 전사(유료 호출)를 다시 하지 않는다.
     boolean skipAuto = v.ledger(k).getBoolean("skipAuto" + k, false);
     boolean aiStopped = !aiStop(p, Vault.today()).isEmpty();
-    boolean autoWanted =
-        (manual || !aiStopped)
-            && shouldAutoTranscribe(
-                autoReady, skipAuto, manual, time > cutoff && Rules.eligible(autoSince, time, now, true));
+    boolean pending = v.ledger(k).getBoolean("hold" + k, false)
+        || v.ledger(k).contains("autoPending" + k) || v.ledger(k).contains("gemPending" + k);
+    if (!autoReady) autoSince = configuredSince();
+    boolean eligible = time > cutoff && Rules.eligible(autoSince, time, now, true);
+    boolean autoWanted = shouldAutoTranscribe(autoReady || autoSince > 0, skipAuto, manual, eligible || pending);
+    if (autoWanted && !v.ledger(k).edit().putBoolean("hold" + k, true).commit()) throw new IOException();
     if (id == null) {
       if (reserved.isEmpty()) {
         reserved = drive.reserve();
@@ -646,8 +642,6 @@ public final class Backup extends Worker {
           throw new IOException("id");
       }
       final String target = reserved;
-      if (autoWanted
-          && !v.ledger(k).edit().putBoolean("hold" + k, true).commit()) throw new IOException();
       // v1.2.0: 백업된 뒤 대화록이 만들어지기 전까지 통화 목록 맨 위에 진행 중으로 보여 준다.
       if (autoWanted) PendingTranscribe.mark(v, k, name);
       SharedPreferences secrets = v.secure();
@@ -666,7 +660,12 @@ public final class Backup extends Worker {
                     throw new IOException("session");
                 }
 
+                public void beforeSend() throws Exception {
+                  if (!drive.shareAllowed(root) || !drive.shareAllowed(parent)) throw new IOException("shared");
+                }
+
                 public String open() throws Exception {
+                  if (!active()) throw new IOException("changed");
                   return drive.openUpload(
                       Drive.info(parent, name)
                           .put("id", target)
@@ -711,9 +710,9 @@ public final class Backup extends Worker {
         || !hash.equals(Archive.hash(f, this::active))
         || !same(f, size, time)) throw new IOException("proof");
     if (!id.equals(previous) || !hash.equals(oldHash)) since = System.currentTimeMillis();
-    if (!v.ledger(k)
-        .edit()
-        .putLong("ok" + k, since)
+    SharedPreferences.Editor verifiedState = v.ledger(k).edit();
+    if (autoWanted) verifiedState.putString("autoPending" + k, id);
+    if (!verifiedState.putLong("ok" + k, since)
         .putString("id" + k, id)
         .putString("digest" + k, hash)
         .putLong("audit" + k, System.currentTimeMillis() + DAY)
@@ -729,24 +728,15 @@ public final class Backup extends Worker {
       uploaded++;
       v.count("up");
     }
-    if (autoReady && !skipAuto && (manual || (time > cutoff && autoWanted))) {
-      boolean pending =
-          id.equals(v.ledger(k).getString("gemPending" + k, ""))
-              || id.equals(v.ledger(k).getString("autoPending" + k, ""));
-      if (manual || pending || autoWanted) {
-        try {
-          autoTranscribe(f, parent, id, props, hash, k, auto);
-        } catch (Exception e) {
-          v.log(EngineSettings.name(auto) + " 대화 정리 보류 · " + Vault.error(e));
-          String m = String.valueOf(e.getMessage());
-          // 결과 형식 오류·인증 오류는 같은 요청을 무한히 반복하지 않도록 보류를 풀고 사유를 남긴다.
-          if ("incomplete".equals(m)
-              || e instanceof JSONException
-              || m.matches("Gemini (401|403)|HTTP (401|403)")) {
-            releaseHold(k, "incomplete".equals(m) || e instanceof JSONException ? "결과 형식 오류" : "키 확인 필요");
-          }
-          throw e;
-        }
+    if (autoWanted) {
+      PendingTranscribe.mark(v, k, name);
+      if (!canRunRequested(autoReady, manual, aiStopped)) return;
+      if (!same(f, size, time)) throw new IOException("changed");
+      try {
+        autoTranscribe(f, parent, id, props, hash, k, auto);
+      } catch (Exception e) {
+        v.log(EngineSettings.name(auto) + " 대화 정리 보류 · " + Vault.error(e));
+        throw e;
       }
     }
     if (!manual && due(f, since, k)) {
@@ -877,7 +867,7 @@ public final class Backup extends Worker {
       Set<String> queue = new HashSet<>(p.getStringSet("geminiDeleteQueue", new HashSet<>()));
       if (queue.isEmpty()) return;
       for (String name : new ArrayList<>(queue)) {
-        if (Gemini.retryDelete(name, secret)) queue.remove(name);
+        if (Gemini.retryDelete(v, name, secret)) queue.remove(name);
       }
       p.edit().putStringSet("geminiDeleteQueue", queue).apply();
     }
@@ -978,7 +968,7 @@ public final class Backup extends Worker {
     }
     String secret = AiKeys.get(v, engine);
     if (secret.isEmpty() || !AiKeys.ready(v, engine)) {
-      releaseHold(k, "엔진 꺼짐");
+      if (!transcriptionConfigured()) releaseHold(k, "엔진 꺼짐");
       return;
     }
     if (!active()) return;
@@ -1007,7 +997,7 @@ public final class Backup extends Worker {
         String ak = attemptsKey(engine, k);
         int attempts = ledger.getInt(ak, 0);
         if (attempts >= 3) {
-          releaseHold(k, "시도 한도 도달");
+          ledger.edit().putString("holdNote" + k, "시도 한도 도달").apply();
           throw new IOException("uncertain");
         }
         if (!ledger.edit().putInt(ak, attempts + 1).commit()) throw new IOException();
@@ -1016,13 +1006,13 @@ public final class Backup extends Worker {
             VocabDict.hint(p.getString(VocabDict.PREF, ""), Transcript.contact(f.getName()));
         try {
           if (EngineSettings.GROQ.equals(engine)) {
-            text = SpeechEngines.transcribeGroq(drive.http, secret, audio);
+            text = SpeechEngines.transcribeGroq(AiGuard.client(drive.http, v, engine, secret, false, () -> active() && v.allowed(f)), secret, audio);
           } else if (EngineSettings.DEEPGRAM.equals(engine)) {
-            text = SpeechEngines.transcribeDeepgram(drive.http, secret, audio);
+            text = SpeechEngines.transcribeDeepgram(AiGuard.client(drive.http, v, engine, secret, false, () -> active() && v.allowed(f)), secret, audio);
           } else {
             text =
                 SpeechEngines.transcribeOpenai(
-                    drive.http, secret, Vault.MODELS[p.getInt("model", 0)], audio, hint);
+                    AiGuard.client(drive.http, v, engine, secret, false, () -> active() && v.allowed(f)), secret, Vault.MODELS[p.getInt("model", 0)], audio, hint);
           }
         } catch (IOException e) {
           // 429(한도)는 시도 횟수에 포함해 3번 뒤 멈추게 하고, 나머지 4xx 거절만 횟수를 되돌린다.
@@ -1069,6 +1059,7 @@ public final class Backup extends Worker {
     byte[] bytes = text.getBytes("UTF-8");
     JSONObject outProps =
         new JSONObject().put("recorded", Long.toString(f.lastModified())).put("audioId", id);
+    if (!v.allowed(f)) throw new IOException("changed");
     String result =
         drive.upload(
             Drive.info(parent, name).put("id", txt).put("appProperties", outProps),
@@ -1076,7 +1067,7 @@ public final class Backup extends Worker {
     if (!txt.equals(result) || !text.equals(drive.read(result))) throw new IOException("proof");
     // 새 녹음 원패스 정리(요약·맥락 교정·이름 추천 캐시). 실패해도 저장된 전사문은 그대로 둔다.
     try {
-      NewCallPipeline.afterTranscribe(v.c, v, drive, txt, f.getName(), text, this::active);
+      NewCallPipeline.afterTranscribe(v.c, v, drive, txt, f.getName(), text, () -> active() && v.allowed(f));
     } catch (Exception ignored) {
     }
     finishEngine(ledger, secrets, k, engine);
@@ -1112,7 +1103,7 @@ public final class Backup extends Worker {
     }
     String secret = secrets.getString("gemini", "");
     if (secret.isEmpty() || !AiKeys.ready(v, EngineSettings.GEMINI)) {
-      releaseHold(k, "엔진 꺼짐");
+      if (!transcriptionConfigured()) releaseHold(k, "엔진 꺼짐");
       return;
     }
     retryGeminiDeletes(secret);
@@ -1141,7 +1132,7 @@ public final class Backup extends Worker {
         String ak = attemptsKey(EngineSettings.GEMINI, k);
         int attempts = ledger.getInt(ak, 0);
         if (attempts >= 3) {
-          releaseHold(k, "시도 한도 도달");
+          ledger.edit().putString("holdNote" + k, "시도 한도 도달").apply();
           throw new IOException("uncertain");
         }
         if (!ledger.edit().putInt(ak, attempts + 1).commit()) throw new IOException();
@@ -1149,7 +1140,7 @@ public final class Backup extends Worker {
           PromptConfig promptCfg = PromptStore.get(v.c);
           String hint =
               VocabDict.hint(p.getString(VocabDict.PREF, ""), Transcript.contact(f.getName()));
-          Gemini gem = new Gemini(drive.http, secret, promptCfg, hint);
+          Gemini gem = new Gemini(AiGuard.client(drive.http, v, EngineSettings.GEMINI, secret, false, () -> active() && v.allowed(f)), secret, promptCfg, hint);
           try {
             text = gem.transcribe(audio);
           } finally {
@@ -1196,6 +1187,7 @@ public final class Backup extends Worker {
     byte[] bytes = text.getBytes("UTF-8");
     JSONObject props =
         new JSONObject().put("recorded", Long.toString(f.lastModified())).put("audioId", id);
+    if (!v.allowed(f)) throw new IOException("changed");
     String result =
         drive.upload(
             Drive.info(parent, name).put("id", txt).put("appProperties", props),
@@ -1203,7 +1195,7 @@ public final class Backup extends Worker {
     if (!txt.equals(result) || !text.equals(drive.read(result))) throw new IOException("proof");
     // 새 녹음 원패스 정리(요약·맥락 교정·이름 추천 캐시). 실패해도 저장된 전사문은 그대로 둔다.
     try {
-      NewCallPipeline.afterTranscribe(v.c, v, drive, txt, f.getName(), text, this::active);
+      NewCallPipeline.afterTranscribe(v.c, v, drive, txt, f.getName(), text, () -> active() && v.allowed(f));
     } catch (Exception ignored) {
     }
     finishGemini(ledger, secrets, k);
@@ -1262,9 +1254,11 @@ public final class Backup extends Worker {
       if (!p.edit().putBoolean("sent" + hash, true).commit()) return;
       String hint =
           VocabDict.hint(p.getString(VocabDict.PREF, ""), Transcript.contact(f.getName()));
+      if (!v.allowed(f)) return;
       String text =
           drive.transcribe(audio, secret, Vault.MODELS[p.getInt("model", 0)], hint);
       byte[] bytes = text.getBytes("UTF-8");
+      if (!v.allowed(f)) return;
       String txt =
           drive.upload(
               Drive.info(parent, name).put("appProperties", props.put("audioId", id)),
@@ -1280,5 +1274,22 @@ public final class Backup extends Worker {
       tmp.delete();
       wav.delete();
     }
+  }
+
+  static boolean canRunRequested(boolean ready, boolean manual, boolean stopped) {
+    return ready && (manual || !stopped);
+  }
+
+  private long configuredSince() {
+    long since = 0;
+    for (String engine : EngineSettings.ENGINES) {
+      long at = AiKeys.enabledSince(v, engine);
+      if (AiKeys.on(p, engine) && at > 0 && (since == 0 || at < since)) since = at;
+    }
+    return since;
+  }
+
+  private boolean transcriptionConfigured() {
+    return configuredSince() > 0 || !AiKeys.firstReady(v).isEmpty();
   }
 }

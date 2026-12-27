@@ -355,4 +355,35 @@ public class ArchiveTest {
     tree.extraAudio = file -> file.getName().equals("voice.vendor");
     assertEquals(1, tree.scan(Set.of(root.getPath()), Set.of()).size());
   }
+
+  @Test
+  public void h09ImportBeforeChunkCancelsWithoutSendingAudio() throws Exception {
+    Fake state = new Fake() {
+      @Override public void beforeSend() { stop = true; }
+    };
+    assertThrows(java.io.InterruptedIOException.class, () -> state.restart().send(f, f.length(), "A", state));
+    assertEquals(0, state.remote.size());
+    assertTrue(f.isFile());
+  }
+
+  @Test
+  public void h09ImportDuringVerificationRetainsOriginal() throws Exception {
+    java.util.concurrent.atomic.AtomicBoolean allowed = new java.util.concurrent.atomic.AtomicBoolean(true);
+    assertThrows(IOException.class, () -> Archive.remove(f, proof, 1, 7, START, id -> {
+      allowed.set(false);
+      return cloud(id, hash);
+    }, allowed::get));
+    assertTrue(f.isFile());
+  }
+
+  @Test
+  public void h10ResumeRefusesNewlySharedMonthBeforeProbe() throws Exception {
+    Fake state = new Fake() {
+      @Override public void beforeSend() throws IOException { throw new IOException("shared"); }
+    };
+    state.url = state.open();
+    assertThrows(IOException.class, () -> state.restart().send(f, f.length(), "A", state));
+    assertEquals(0, state.probes);
+    assertEquals(0, state.remote.size());
+  }
 }

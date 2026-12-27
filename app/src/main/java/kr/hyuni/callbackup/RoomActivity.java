@@ -63,7 +63,7 @@ public final class RoomActivity extends ChatBase {
   boolean briefingLoaded, briefingLoading;
   String briefingError = "";
   // 폰에서 불러온 녹음: 빈 방을 열어도 자동 API 전사를 하지 않는다.
-  boolean noAutoTranscribe;
+  boolean noAutoTranscribe, localRecording;
   // v1.2.0: 통화녹음 방도 녹음 길이와 상관없이 듣기 | 브리핑 탭을 보여 준다(RoomTabs).
   TextView transcribeBanner;
   boolean transcribing;
@@ -198,6 +198,7 @@ public final class RoomActivity extends ChatBase {
     local = LocalStore.isLocal(id);
     recording = in.getBooleanExtra("recording", false);
     noAutoTranscribe = in.getBooleanExtra("noAuto", false);
+    localRecording = in.getBooleanExtra("localRecording", false);
     audio = in.getStringExtra("audio");
     owner = in.getStringExtra("owner");
     // v1.2.2: 혹시라도 extra 가 빠진 인텐트가 들어와도 NPE 가 나지 않게 빈 문자열로 맞춘다.
@@ -648,6 +649,7 @@ public final class RoomActivity extends ChatBase {
   void autoTranscribeRecording() {
     if (doc != null && !doc.lines.isEmpty()) return;
     Vault v = new Vault(this);
+    if (NewCallPipeline.isLocalOnly(v) || LocalStore.deleted(this, id)) return;
     if (!v.online()) {
       toast("인터넷에 연결되면 AI로 전사할 수 있어요 · 다시 정리에서 직접 입력도 돼요");
       retranscribeSheet();
@@ -873,7 +875,7 @@ public final class RoomActivity extends ChatBase {
 
   void confirmDeleteRecording() {
     new AlertDialog.Builder(this)
-        .setMessage("이 녹음을 삭제할까요?\n원본 파일과 전사본·브리핑이 함께 삭제돼요.")
+        .setMessage("이 녹음을 삭제할까요?\n녹음과 전사본·브리핑을 영구 삭제하며 복구할 수 없어요. 폴더에서 불러온 녹음은 휴대폰 원본이 삭제돼요. 파일 직접 선택으로 만든 사본은 원본이 남아요.")
         .setNegativeButton("취소", null)
         .setPositiveButton("삭제", (d, w) -> deleteRecordingNow())
         .show();
@@ -1465,6 +1467,14 @@ public final class RoomActivity extends ChatBase {
 
   // 템플릿(기본 / 회의록 / 인터뷰)별 결과를 만들고 같은 브리핑 캐시 파일에 병합 저장한다.
   void generateBriefing(String template) {
+    Vault v = new Vault(this);
+    if (localRecording || NewCallPipeline.isLocalOnly(v)) {
+      String chosen = CallerNameSuggester.pickEngine(v);
+      confirmSend(chosen, "전사문", () -> generateBriefing(template, chosen));
+    } else generateBriefing(template, "");
+  }
+
+  private void generateBriefing(String template, String confirmedEngine) {
     final String tpl = Briefing.normalizeTemplate(template);
     if (briefingLoading) return;
     if (doc == null || doc.lines.isEmpty()) {
@@ -1494,12 +1504,13 @@ public final class RoomActivity extends ChatBase {
     new Thread(
             () -> {
               try {
-                String reply = SummaryBackfill.ask(engine, key, system, transcript);
+                if (LocalStore.deleted(app, id)) return;
+                String reply = SummaryBackfill.ask(v, engine, key, system, transcript, engine.equals(confirmedEngine));
                 Briefing.Data data = Briefing.parse(reply, tpl);
                 if (data == null || !data.hasTemplate(tpl)) throw new java.io.IOException("empty");
                 data.fp = fp;
                 // 기존 기본 브리핑 등 다른 템플릿 캐시가 있으면 비어 있는 칸만 채워 보존한다.
-                Briefing.save(app, id, data);
+                if (!Briefing.save(app, id, data)) throw new java.io.IOException("briefing");
                 runOnUiThread(
                     () -> {
                       if (isDestroyed() || isFinishing()) return;
@@ -1589,7 +1600,7 @@ public final class RoomActivity extends ChatBase {
         this::openShareSheet);
     s.row(
         "이 통화 삭제",
-        "Drive 오디오와 대화 정리가 휴지통으로 이동돼요",
+        CallDelete.notice(local, !local),
         "삭제",
         Sheet.PILL_RED,
         this::confirmDeleteCall);
@@ -1598,9 +1609,9 @@ public final class RoomActivity extends ChatBase {
   // 통화방(일반 통화) 삭제: 녹음방의 '이 녹음 삭제'와 같은 단일 확인 취소/삭제.
   void confirmDeleteCall() {
     new AlertDialog.Builder(this)
-        .setMessage("이 통화를 삭제할까요?\nDrive 오디오와 대화 정리가 휴지통으로 이동돼요.")
+        .setMessage("이 통화를 삭제할까요?\n" + CallDelete.notice(local, !local))
         .setNegativeButton("취소", null)
-        .setPositiveButton("삭제", (d, w) -> deleteCallNow())
+        .setPositiveButton(local ? "영구 삭제" : "휴지통으로", (d, w) -> deleteCallNow())
         .show();
   }
 
@@ -1650,9 +1661,9 @@ public final class RoomActivity extends ChatBase {
                       setResult(RESULT_OK);
                       finish();
                     } else if (res == CallDelete.DELETED_PARTIAL) {
-                      toast("대화 정리는 삭제했어요 · 오디오는 지우지 못했어요");
                       setResult(RESULT_OK);
-                      finish();
+                      new AlertDialog.Builder(this).setMessage("대화 정리는 휴지통으로 이동했지만 오디오는 남아 있어요.")
+                          .setPositiveButton("확인", null).setOnDismissListener(dlg -> finish()).show();
                     } else {
                       toast("삭제하지 못했어요 · 잠시 뒤 다시 시도해 주세요");
                     }
@@ -1703,14 +1714,15 @@ public final class RoomActivity extends ChatBase {
   boolean applyLocal(String before, String after) {
     if (after == null || after.equals(before)) return false;
     if (local) {
-      if (!LocalStore.save(this, id, after)) {
-        toast("로컬 저장에 실패했어요 · 저장 공간을 확인해 주세요");
+      if (!LocalStore.saveIfUnchanged(this, id, before, after)) {
+        compareEdit(after);
         return false;
       }
       TempUpgradePolicy.markEdited(new Vault(this).p, id);
     } else {
       if (!PendingQueue.mark(this, owner, id, before, after)) {
-        toast("수정을 저장하지 못했어요 · 저장 공간을 확인한 뒤 다시 시도해 주세요");
+        new AlertDialog.Builder(this).setMessage("저장 대기열을 읽거나 쓸 수 없어 수정을 보류했어요. 기존 편집은 유지돼요.")
+            .setPositiveButton("확인", null).show();
         return false;
       }
     }
@@ -1936,7 +1948,19 @@ public final class RoomActivity extends ChatBase {
       toast(EngineSettings.name(engine) + " 사용이 꺼져 있어요 · AI 대화 정리 설정에서 켜 주세요");
       return;
     }
-    runRetranscribe(engine, false);
+    if (localRecording || NewCallPipeline.isLocalOnly(kv)) {
+      confirmSend(engine, "녹음 파일", () -> runRetranscribe(engine, false, true));
+    } else runRetranscribe(engine, false);
+  }
+
+  private void confirmSend(String engine, String data, Runnable send) {
+    final String selected = id;
+    new AlertDialog.Builder(this).setTitle("이 녹음만 외부로 보낼까요?")
+        .setMessage(data + "을 " + EngineSettings.name(engine) + " 서버에 보내요. 자동 전송은 계속 꺼져 있어요.")
+        .setNegativeButton("취소", null)
+        .setPositiveButton("이번만 전송", (dialog, which) -> {
+          if (selected.equals(id) && !LocalStore.deleted(this, selected)) send.run();
+        }).show();
   }
 
   void missingKeySheet(String engine) {
@@ -1988,11 +2012,11 @@ public final class RoomActivity extends ChatBase {
     return FullRetranscribe.filterTranscript(text, durationMs);
   }
 
-  void runRetranscribe(String engine) {
-    runRetranscribe(engine, false);
+  void runRetranscribe(String engine, boolean auto) {
+    runRetranscribe(engine, auto, false);
   }
 
-  void runRetranscribe(String engine, boolean auto) {
+  private void runRetranscribe(String engine, boolean auto, boolean confirmed) {
     final String audioId = audio;
     final Drive d = drive;
     final boolean localRun = local;
@@ -2051,7 +2075,8 @@ public final class RoomActivity extends ChatBase {
                         openaiModel,
                         person,
                         source,
-                        localRun ? Drive.HTTP : d.http,
+                        AiGuard.client(localRun ? Drive.HTTP : d.http, new Vault(app), engine, key,
+                            confirmed && !auto, () -> !LocalStore.deleted(app, id)),
                         auto);
                 if (durationMs <= 0) durationMs = Recordings.durationOf(source);
                 String text = FullRetranscribe.filterTranscript(rawText, durationMs);
@@ -2097,7 +2122,7 @@ public final class RoomActivity extends ChatBase {
                   TempUpgradePolicy.clear(vault.p, id);
                   refreshCaches(result);
                 } else {
-                  if (PendingQueue.find(app, ownerNow, id) != null
+                  if (PendingQueue.blocksWrite(app, ownerNow, id)
                       || EditStamp.get(app, id) != startStamp) {
                     if (!isDestroyed())
                       runOnUiThread(
@@ -2160,6 +2185,7 @@ public final class RoomActivity extends ChatBase {
   }
 
   void manualSheet() {
+    final String before = doc.raw;
     final Sheet s =
         Sheet.open(
             this,
@@ -2183,18 +2209,16 @@ public final class RoomActivity extends ChatBase {
         "저장",
         true,
         () -> {
-          String before = doc.raw;
           String raw = SpeechEngines.manual(sum.getText().toString(), body.getText().toString());
           if (raw.isEmpty()) {
             toast("대사를 한 줄 이상 적어 주세요");
             return;
           }
-          s.dismiss();
           if (raw.equals(before)) {
             toast("바뀐 내용이 없어요");
             return;
           }
-          if (applyLocal(before, raw)) toast("직접 입력을 저장했어요");
+          if (applyLocal(before, raw)) s.dismiss();
         });
   }
 
@@ -2324,6 +2348,7 @@ public final class RoomActivity extends ChatBase {
   // Keeps the inbox list cache and its preview file in step with the edited transcript right away.
   // 로컬 저장은 호출부(applyLocal·runRetranscribe)에서 한 번만 한다.
   void refreshCaches(String raw) {
+    if (local) return;
     try {
       byte[] bytes = raw.getBytes(java.nio.charset.StandardCharsets.UTF_8);
       String newVersion =
@@ -2647,18 +2672,19 @@ public final class RoomActivity extends ChatBase {
     String before = selected.source.raw;
     String next;
     int targetIndex = selected.index;
-    if (!before.equals(doc.raw)) {
+    Transcript latest = local ? new Transcript(LocalStore.read(this, id)) : doc;
+    if (!before.equals(latest.raw)) {
       // 편집 중에 다른 대사가 추가되는 등 문서가 바뀌었다: 같은 말풍선을 현재 문서에서 다시 찾는다.
-      int at = BubbleEdit.locate(doc, selected);
+      int at = BubbleEdit.locate(latest, selected);
       if (at < 0) {
-        toast("대화가 바뀌어서 고친 내용을 적용하지 못했어요 · 말풍선을 다시 길게 눌러 주세요");
+        compareEdit(selected.next());
         return;
       }
-      BubbleEdit rebased = new BubbleEdit(doc, at);
+      BubbleEdit rebased = new BubbleEdit(latest, at);
       rebased.swapped = selected.swapped;
       rebased.text = selected.text;
       if (!rebased.valid()) return;
-      before = doc.raw;
+      before = latest.raw;
       next = rebased.next();
       targetIndex = at;
     } else {
@@ -3217,5 +3243,21 @@ public final class RoomActivity extends ChatBase {
       closed = true;
       if (inflight != null) inflight.cancel();
     }
+  }
+
+  private void compareEdit(String draftText) {
+    String current = local ? LocalStore.read(this, id) : doc.raw;
+    android.widget.TextView text = new android.widget.TextView(this);
+    text.setPadding(dp(20), dp(12), dp(20), dp(12));
+    text.setTextIsSelectable(true);
+    text.setText("저장된 대화\n" + current + "\n\n내 수정안\n" + draftText);
+    android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+    scroll.addView(text);
+    new AlertDialog.Builder(this)
+        .setTitle("저장하지 못했어요 · 두 내용을 확인해 주세요")
+        .setView(scroll)
+        .setNegativeButton("입력 유지", null)
+        .setPositiveButton("최신 내용 다시 열기", (dialog, which) -> recreate())
+        .show();
   }
 }

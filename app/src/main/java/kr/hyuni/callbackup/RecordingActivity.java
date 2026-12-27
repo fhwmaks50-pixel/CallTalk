@@ -141,15 +141,16 @@ public final class RecordingActivity extends ChatBase {
     hintBox.setPadding(dp(20), dp(18), dp(20), dp(18));
     elapsedLine = label(hintBox, "지금까지 00:00 녹음했어요", 16, theme.ink, true);
     elapsedLine.setGravity(Gravity.CENTER);
-    TextView info1 = label(hintBox, "녹음은 폰 안에만 저장돼요", 14, theme.sub, false);
+    boolean localOnly = NewCallPipeline.isLocalOnly(new Vault(this));
+    TextView info1 = label(hintBox, localOnly ? "로컬 전용 · 녹음은 폰 안에만 저장돼요" : "자동 전사 시 녹음이 선택한 AI 서버로 전송돼요", 14, theme.sub, false);
     info1.setGravity(Gravity.CENTER);
     info1.setPadding(0, dp(10), 0, 0);
     TextView info2 =
-        label(hintBox, "1분 조각 전사를 켜면 1분마다 전사한 문장이 여기에 올라와요", 13, theme.sub, false);
+        label(hintBox, localOnly ? "자동 전송을 하지 않아요" : "1분 조각 전사를 켜면 1분마다 전사한 문장이 여기에 올라와요", 13, theme.sub, false);
     info2.setGravity(Gravity.CENTER);
     info2.setPadding(0, dp(4), 0, 0);
     TextView info3 =
-        label(hintBox, "정지하면 원본 저장 후 전체 전사 · 맥락 교정 · 브리핑을 자동으로 정리해요", 13, theme.sub, false);
+        label(hintBox, localOnly ? "다시 정리에서 이 녹음만 직접 전송할 수 있어요" : "정지 후 설정에 따라 전체 전사 · 맥락 교정 · 브리핑을 정리해요", 13, theme.sub, false);
     info3.setGravity(Gravity.CENTER);
     info3.setPadding(0, dp(4), 0, 0);
     LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(-1, -2);
@@ -279,8 +280,8 @@ public final class RecordingActivity extends ChatBase {
     if (isFinishing() || isDestroyed() || stopping) return;
     if (Recorder.isRecording()) sawRecording = true;
     else if (sawRecording && !Recorder.isFinalizing()) {
-      showDiscardIfAny();
-      finish();
+      if (!showDiscardIfAny()) showErrorAndFinish();
+      else finish();
     }
   }
 
@@ -312,8 +313,8 @@ public final class RecordingActivity extends ChatBase {
         || System.currentTimeMillis() >= deadline) {
       String err = Recorder.error;
       if (err != null && !err.isEmpty()) {
-        Recorder.error = "";
-        toast(err);
+        showErrorAndFinish();
+        return;
       }
       // 3초 미만·무음이라 버려졌으면 이름 지정 창 없이 안내만 띄우고 닫는다.
       if (showDiscardIfAny()) {
@@ -387,7 +388,9 @@ public final class RecordingActivity extends ChatBase {
     String err = Recorder.error;
     if (err != null && !err.isEmpty()) {
       Recorder.error = "";
-      toast(err);
+      new android.app.AlertDialog.Builder(this).setMessage(err).setPositiveButton("확인", null)
+          .setOnDismissListener(d -> finish()).show();
+      return;
     }
     finish();
   }

@@ -81,6 +81,8 @@ final class Archive {
         || !proof.unchanged(f)
         || !f.getCanonicalFile().equals(f)
         || !permitted.getAsBoolean()) return false;
-    return f.delete();
+    synchronized (Recordings.INDEX_LOCK) {
+      return permitted.getAsBoolean() && proof.unchanged(f) && f.delete();
+    }
   }
 }

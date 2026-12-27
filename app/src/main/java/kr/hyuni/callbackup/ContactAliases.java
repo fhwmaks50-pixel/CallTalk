@@ -282,4 +282,13 @@ final class ContactAliases {
         .replaceAll("[\"'“”‘’「」『』\\[\\]]+$", "")
         .trim();
   }
+
+  static String maskNumbers(String text) {
+    if (text == null) return "";
+    return text.replaceAll("\\+?\\p{Nd}(?:[\\s().‐‑–—-]*\\p{Nd}){6,}", "[번호 가림]");
+  }
+
+  static String privatePrompt(boolean business, String transcript) {
+    return buildUserPrompt("비공개", business, maskNumbers(transcript));
+  }
 }

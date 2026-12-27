@@ -53,7 +53,7 @@ public final class PendingSync extends Worker {
       File f = PendingQueue.file(c, owner);
       List<PendingEdits.Item> items;
       synchronized (PendingQueue.class) {
-        items = PendingEdits.load(f);
+        items = PendingEdits.checked(f);
       }
       if (items.isEmpty()) return Result.success();
       if (!owner.equals(v.owner())) return Result.success();
@@ -70,31 +70,43 @@ public final class PendingSync extends Worker {
       for (PendingEdits.Item it : new ArrayList<>(items)) {
         if (isStopped()) return Result.retry();
         if (!owner.equals(new Vault(c).owner())) return Result.success();
-        PendingEdits.Item current;
-        synchronized (PendingQueue.class) {
-          current = PendingEdits.find(PendingEdits.load(f), it.id);
-        }
-        if (current == null) continue;
+        PendingEdits.Item current = it;
         try {
-          d.replaceText(current.id, current.base, current.text);
+          // A previous worker may have stopped after PATCH but before writing the receipt.
+          if (!it.sending.isEmpty()) {
+            String remote = d.read(it.id);
+            synchronized (PendingQueue.class) {
+              List<PendingEdits.Item> latest = PendingEdits.checked(f);
+              boolean more = PendingEdits.reconcile(latest, it.id, remote);
+              if (!PendingEdits.save(f, latest)) return Result.retry();
+              if (!more) continue;
+            }
+          }
           synchronized (PendingQueue.class) {
-            List<PendingEdits.Item> latest = PendingEdits.load(f);
-            latest = PendingEdits.remove(latest, current.id, current.text);
-            // 업로드 중에 더 새 편집 C가 들어왔으면 C의 기준 원문을 방금 올린 B로 옮긴다.
-            latest = PendingEdits.rebase(latest, current.id, current.text);
-            PendingEdits.save(f, latest);
+            List<PendingEdits.Item> snapshot = PendingEdits.checked(f);
+            current = PendingEdits.find(snapshot, it.id);
+            if (current == null) continue;
+            current.sending = current.text;
+            if (!PendingEdits.save(f, snapshot)) return Result.retry();
+          }
+          d.replaceText(current.id, current.base, current.sending);
+          synchronized (PendingQueue.class) {
+            List<PendingEdits.Item> latest = PendingEdits.checked(f);
+            // replaceText verified the actual remote text, including the no-op case.
+            if (PendingEdits.reconcile(latest, current.id, current.sending)) retry = true;
+            if (!PendingEdits.save(f, latest)) return Result.retry();
           }
           changed = true;
         } catch (Exception e) {
           String m = String.valueOf(e.getMessage());
           boolean conflict = "conflict".equals(m) || "HTTP 412".equals(m);
           synchronized (PendingQueue.class) {
-            List<PendingEdits.Item> latest = PendingEdits.load(f);
+            List<PendingEdits.Item> latest = PendingEdits.checked(f);
             PendingEdits.Item target = PendingEdits.find(latest, current.id);
             if (target != null) {
               target.attempts++;
               if (conflict) PendingEdits.conflict(latest, current.id);
-              PendingEdits.save(f, latest);
+              if (!PendingEdits.save(f, latest)) return Result.retry();
             }
           }
           if (conflict) {
@@ -109,6 +121,8 @@ public final class PendingSync extends Worker {
       if (changed) v.log("수정한 대화를 Drive에 저장했어요");
       return retry ? Result.retry() : Result.success();
     } catch (Exception e) {
+      if ("queue unreadable".equals(e.getMessage()))
+        new Vault(c).log("저장 대기열을 읽지 못해 기존 편집을 보존하고 동기화를 보류했어요");
       return Result.retry();
     } finally {
       LOCK.unlock();

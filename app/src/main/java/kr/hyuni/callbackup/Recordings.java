@@ -27,7 +27,7 @@ final class Recordings {
   static final String INDEX = "recordings.json";
   static final String EXT = ".m4a";
   // recordings.json 색인의 읽기-수정-쓰기를 한 번에 하나씩만 돌린다.
-  private static final Object INDEX_LOCK = new Object();
+  static final Object INDEX_LOCK = new Object();
 
   // 폴더에 이미 있는 이름에서 알아보는 패턴들
   static final Pattern DATE_UNDERSCORE = Pattern.compile("^(\\d{8})_(\\d{6})$");
@@ -210,18 +210,58 @@ final class Recordings {
     }
   }
 
-  private static List<JSONObject> rawItems(Context c) {
+  static List<JSONObject> checkedItems(File file) {
     List<JSONObject> out = new ArrayList<>();
-    String raw = readText(indexFile(c));
-    if (raw.trim().isEmpty()) return out;
+    if (Files.notExists(file.toPath())) return out;
     try {
-      JSONArray arr = new JSONObject(raw).optJSONArray("items");
-      if (arr == null) return out;
+      String raw = StandardCharsets.UTF_8.newDecoder()
+          .decode(java.nio.ByteBuffer.wrap(Files.readAllBytes(file.toPath()))).toString();
+      JSONTokener tokens = new JSONTokener(raw);
+      JSONArray arr = new JSONObject(tokens).getJSONArray("items");
+      if (tokens.nextClean() != 0) throw new IllegalStateException();
       for (int i = 0; i < arr.length(); i++) {
-        JSONObject o = arr.optJSONObject(i);
-        if (o != null) out.add(o);
+        JSONObject o = arr.getJSONObject(i);
+        if (!(o.get("path") instanceof String) || !new File(o.getString("path")).isAbsolute()
+            || !LocalStore.isLocal(o.getString("id"))) throw new IllegalStateException();
+        out.add(o);
       }
-    } catch (Exception ignored) {
+      return out;
+    } catch (Exception unreadable) {
+      throw new IllegalStateException("recording index unavailable", unreadable);
+    }
+  }
+
+  private static List<JSONObject> rawItems(Context c) {
+    try { return checkedItems(indexFile(c)); }
+    catch (IllegalStateException unreadable) { return new ArrayList<>(); }
+  }
+
+  // 외부 폴더에 결과가 보이기 전에 제외 경로를 먼저 기록한다. 색인 실패 시에도 유지한다.
+  private static File reservation(Context c, File file) {
+    return new File(new File(c.getFilesDir(), "recording-reservations"),
+        LocalStore.idFor(file).substring(LocalStore.PREFIX.length()));
+  }
+
+  static boolean reserve(Context c, File file) {
+    synchronized (INDEX_LOCK) {
+      File pending = reservation(c, file);
+      String path = canonicalPath(file.getAbsolutePath());
+      if (pending.isFile() && path.equals(readText(pending))) return true;
+      return LocalStore.saveFile(pending, path);
+    }
+  }
+
+  private static Set<String> reserved(Context c) {
+    Set<String> out = activePaths();
+    File dir = new File(c.getFilesDir(), "recording-reservations");
+    if (Files.notExists(dir.toPath())) return out;
+    File[] entries = dir.listFiles();
+    if (entries == null) throw new IllegalStateException();
+    for (File entry : entries) {
+      if (entry.getName().endsWith(".tmp")) continue;
+      String path = readText(entry);
+      if (!new File(path).isAbsolute()) throw new IllegalStateException();
+      out.add(path);
     }
     return out;
   }
@@ -244,10 +284,18 @@ final class Recordings {
 
   // imported=true: 폰 기본 녹음기 등의 파일을 불러온 것(열어도 자동 API 전사를 하지 않는다).
   static String add(Context c, File file, long startedAt, long durationMs, boolean imported) {
+    return add(c, file, startedAt, durationMs, imported, false);
+  }
+
+  static String add(Context c, File file, long startedAt, long durationMs, boolean imported,
+      boolean localOnly) {
     if (c == null || file == null || !file.isFile()) return "";
-    String id = LocalStore.idFor(file);
     synchronized (INDEX_LOCK) {
-      List<JSONObject> items = rawItems(c);
+      if (!file.isFile() || !reserve(c, file)) return "";
+      String id = LocalStore.freshId(c, file, LocalStore.idFor(file));
+      List<JSONObject> items;
+      try { items = checkedItems(indexFile(c)); }
+      catch (IllegalStateException unreadable) { return ""; }
       for (int i = items.size() - 1; i >= 0; i--)
         if (id.equals(items.get(i).optString("id", ""))) items.remove(i);
       try {
@@ -258,6 +306,7 @@ final class Recordings {
                 .put("name", file.getName())
                 .put("startedAt", startedAt)
                 .put("durationMs", Math.max(0, durationMs));
+        if (localOnly) o.put("localOnly", true);
         if (imported) {
           o.put("imported", true);
           // 불러온 녹음은 확장자를 뗀 파일명을 기본 표시 이름으로 저장한다(예: '우리나라의 가을하늘 2').
@@ -265,11 +314,13 @@ final class Recordings {
           if (!t.isEmpty()) o.put("title", t);
         }
         items.add(o);
-        writeItems(c, items);
-      } catch (Exception ignored) {
+        if (!writeItems(c, items)) return "";
+        reservation(c, file).delete();
+        return id;
+      } catch (Exception failure) {
+        return "";
       }
     }
-    return id;
   }
 
   // ───────── 폰 기본 녹음기 파일 불러오기 ─────────
@@ -393,7 +444,9 @@ final class Recordings {
   static List<File> listUnregistered(Context c) {
     List<File> out = new ArrayList<>();
     if (c == null) return out;
-    Set<String> known = recordedPaths(c);
+    Set<String> known = activePaths();
+    // 등록 실패로 보류된 파일도 사용자가 다시 등록할 수 있도록 한다.
+    for (JSONObject row : checkedItems(indexFile(c))) known.add(canonicalPath(row.optString("path")));
     Set<String> seen = new HashSet<>();
     for (File dir : scanDirs(c)) {
       collectAudioFiles(dir, SCAN_MAX_DEPTH, known, seen, out);
@@ -406,6 +459,7 @@ final class Recordings {
   static String importFile(Context c, File file) {
     if (c == null || file == null || !file.isFile()) return "";
     long at = file.lastModified() > 0 ? file.lastModified() : System.currentTimeMillis();
+    if (!reserve(c, file)) return "";
     return add(c, file, at, durationOf(file), true);
   }
 
@@ -495,28 +549,16 @@ final class Recordings {
   }
 
   static Set<String> recordedPaths(Context c) {
-    Set<String> out = new HashSet<>();
-    if (c == null) return out;
-    for (JSONObject o : rawItems(c)) {
-      String p = o.optString("path", "");
-      if (p.isEmpty()) continue;
-      try {
-        out.add(new File(p).getCanonicalPath());
-      } catch (Exception e) {
-        out.add(p);
-      }
+    synchronized (INDEX_LOCK) {
+      Set<String> out = reserved(c);
+      for (JSONObject o : checkedItems(indexFile(c))) out.add(canonicalPath(o.optString("path")));
+      return out;
     }
-    return out;
   }
 
-  // 색인에 등록된 현장·불러온 녹음의 파일 이름(소문자).
   static Set<String> recordedNames(Context c) {
     Set<String> out = new HashSet<>();
-    if (c == null) return out;
-    for (JSONObject o : rawItems(c)) {
-      String n = o.optString("name", "");
-      if (!n.isEmpty()) out.add(n.toLowerCase(Locale.ROOT));
-    }
+    for (String path : recordedPaths(c)) out.add(new File(path).getName().toLowerCase(Locale.ROOT));
     return out;
   }
 
@@ -653,28 +695,22 @@ final class Recordings {
   // 지금 녹음 중인 파일은 안전 가드로 남겨 둔다. 지운 항목 수를 돌려준다.
   static int deleteIds(Context c, Set<String> ids) {
     if (c == null || ids == null || ids.isEmpty()) return 0;
-    File idx = indexFile(c);
-    Removal plan;
     synchronized (INDEX_LOCK) {
-      plan = planRemoval(readText(idx), ids, activePaths());
-      if (plan.removedIds.isEmpty()) return 0;
-      writeItems(c, plan.kept);
-    }
-    for (String path : plan.paths) {
-      if (path == null || path.isEmpty()) continue;
-      File f = new File(path);
-      try {
-        if (f.isFile()) f.delete();
-      } catch (Exception ignored) {
+      List<JSONObject> items;
+      try { items = checkedItems(indexFile(c)); }
+      catch (IllegalStateException unreadable) { return 0; }
+      Set<String> active = activePaths();
+      int removed = 0;
+      for (Iterator<JSONObject> it = items.iterator(); it.hasNext();) {
+        JSONObject o = it.next();
+        String id = o.optString("id"), path = o.optString("path");
+        if (!ids.contains(id) || isProtected(path, active)) continue;
+        if (!LocalStore.deleteLocal(c, id, path)) continue;
+        it.remove();
+        removed++;
       }
+      return removed > 0 && writeItems(c, items) ? removed : 0;
     }
-    for (String id : plan.removedIds) {
-      File txt = LocalStore.fileFor(c, id);
-      if (txt != null && txt.isFile()) txt.delete();
-      File brief = Briefing.fileFor(c, id);
-      if (brief != null && brief.isFile()) brief.delete();
-    }
-    return plan.removedIds.size();
   }
 
   static int deleteAll(Context c, List<Item> items) {
@@ -689,21 +725,9 @@ final class Recordings {
     return deleteIds(c, Collections.singleton(item.id)) > 0;
   }
 
-  // 방 안(≡ → 이 녹음 삭제)에서 한 건 삭제. 색인에 없더라도 넘겨받은 경로·전사본·브리핑을 지운다.
+  // 오래된 방에서 같은 경로를 재사용한 새 파일을 지우지 않는다.
   static boolean deleteById(Context c, String id, String path) {
-    if (c == null || id == null || id.isEmpty()) return false;
-    int n = deleteIds(c, Collections.singleton(id));
-    if (n > 0) return true;
-    String canon = canonicalPath(path);
-    if (canon.isEmpty() || activePaths().contains(canon)) return false;
-    boolean any = false;
-    File f = new File(path);
-    if (f.isFile() && f.delete()) any = true;
-    File txt = LocalStore.fileFor(c, id);
-    if (txt != null && txt.isFile() && txt.delete()) any = true;
-    File brief = Briefing.fileFor(c, id);
-    if (brief != null && brief.isFile() && brief.delete()) any = true;
-    return any;
+    return id != null && deleteIds(c, Collections.singleton(id)) > 0;
   }
 
   static final class Item {
@@ -711,7 +735,7 @@ final class Recordings {
     long startedAt, durationMs, date;
     int speakerCount;
     boolean hasText;
-    boolean imported;
+    boolean imported, localOnly;
   }
 
   static String titleFor(long at) {
@@ -743,12 +767,10 @@ final class Recordings {
     if (c == null) return out;
     long now = System.currentTimeMillis();
     List<JSONObject> items = rawItems(c);
-    boolean dirty = false;
     for (JSONObject o : items) {
       String path = o.optString("path", "");
       File f = new File(path);
       if (path.isEmpty() || !f.isFile()) {
-        dirty = true;
         continue;
       }
       Item it = new Item();
@@ -760,6 +782,7 @@ final class Recordings {
       it.date = it.startedAt;
       it.durationMs = o.optLong("durationMs", 0);
       it.imported = o.optBoolean("imported", false);
+      it.localOnly = o.optBoolean("localOnly", false);
       it.title = o.optString("title", "");
       if (it.title.isEmpty()) it.title = titleFor(it.startedAt);
       it.when = whenLabel(it.startedAt, now);
@@ -775,16 +798,6 @@ final class Recordings {
         it.preview = "전사 전 · 눌러서 정리해요";
       }
       out.add(it);
-    }
-    if (dirty) {
-      // 락 안에서 최신 파일을 다시 읽어야 방금 add/setTitle 로 들어온 항목을 덮어 지우지 않는다.
-      synchronized (INDEX_LOCK) {
-        List<JSONObject> kept = new ArrayList<>();
-        for (JSONObject o : rawItems(c)) {
-          if (new File(o.optString("path", "")).isFile()) kept.add(o);
-        }
-        writeItems(c, kept);
-      }
     }
     out.sort(Comparator.comparingLong((Item it) -> it.startedAt).reversed());
     return out;

@@ -139,8 +139,16 @@ final class AiSettingsPanel {
             host.rebuild();
             return;
           }
-          PhoneLookup.setEnabled(host.v, checked);
-          host.rebuild();
+          if (!checked) {
+            PhoneLookup.setEnabled(host.v, false);
+            host.rebuild();
+            return;
+          }
+          new android.app.AlertDialog.Builder(host).setTitle("번호 자동 조회를 허용할까요?")
+              .setMessage(PhoneLookup.DISCLOSURE)
+              .setNegativeButton("취소", null)
+              .setPositiveButton("허용", (dialog, which) -> PhoneLookup.setEnabled(host.v, true))
+              .setOnDismissListener(d -> host.rebuild()).show();
         });
     head.addView(sw);
     box.addView(head);

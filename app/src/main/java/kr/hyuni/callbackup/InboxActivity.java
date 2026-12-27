@@ -30,7 +30,7 @@ import java.util.*;
 import java.util.concurrent.*;
 import org.json.*;
 
-public final class InboxActivity extends ChatBase {
+public class InboxActivity extends ChatBase {
   final ArrayList<Entry> all = new ArrayList<>(), shown = new ArrayList<>();
   final ExecutorService previews = Executors.newFixedThreadPool(3);
   final ExecutorService searchPool = Executors.newSingleThreadExecutor();
@@ -39,7 +39,6 @@ public final class InboxActivity extends ChatBase {
   final ExecutorService aliasPool = Executors.newSingleThreadExecutor();
   final Handler timer = new Handler(Looper.getMainLooper());
   final Handler saver = new Handler(Looper.getMainLooper());
-  final Handler aiTimer = new Handler(Looper.getMainLooper());
   volatile int epoch, search;
   volatile String aiEngine = "";
   Future<?> searchJob, prefetchJob;
@@ -47,8 +46,8 @@ public final class InboxActivity extends ChatBase {
   long lastListNotify;
   long badgeBaseline;
   Set<String> badgeSeen = Collections.emptySet();
-  int aiTicket;
-  boolean aiLoading, aiTried, bodyLoading;
+  volatile int aiTicket;
+  boolean aiLoading, bodyLoading;
   String aiQuery = "";
   final List<AiCard> aiCards = new ArrayList<>();
   Drive drive;
@@ -94,6 +93,7 @@ public final class InboxActivity extends ChatBase {
   String pendingSig = "";
   boolean refreshingList;
   int seenFullSeq;
+  int shownRecoveryCount;
   LinearLayout tabBar, recContainer, recBanner;
   LinearLayout tabCallView, tabMicView;
   ImageView tabCallIcon, tabMicIcon;
@@ -307,7 +307,7 @@ public final class InboxActivity extends ChatBase {
     chunkTitle.setContentDescription("1분 조각 전사 · API 절약");
     label(
         chunkCol,
-        "켜면 1분마다 조각을 미리 전사해요 · 꺼도 정지 후 전체 전사는 그대로예요",
+        "켜면 1분마다 미리 전사해요 · 로컬 전용에서는 자동 전송하지 않아요",
         11,
         theme.sub,
         false);
@@ -630,7 +630,7 @@ public final class InboxActivity extends ChatBase {
     if (picked.isEmpty()) return;
     final int n = picked.size();
     new AlertDialog.Builder(this)
-        .setMessage("선택한 " + n + "개 녹음을 삭제할까요?\n원본 파일과 전사본·브리핑이 함께 삭제돼요.")
+        .setMessage("선택한 " + n + "개 녹음을 삭제할까요?\n녹음과 전사본·브리핑을 영구 삭제하며 복구할 수 없어요. 폴더에서 불러온 녹음은 휴대폰 원본이 삭제돼요. 파일 직접 선택으로 만든 사본은 원본이 남아요.")
         .setNegativeButton("취소", null)
         .setPositiveButton("삭제", (d, w) -> deleteSelectedRecordings(picked))
         .show();
@@ -709,13 +709,15 @@ public final class InboxActivity extends ChatBase {
     final List<Entry> picked = selectedCallEntries();
     if (picked.isEmpty()) return;
     final int n = picked.size();
+    boolean phone = picked.stream().anyMatch(e -> LocalStore.isLocal(e.id));
+    boolean cloud = picked.stream().anyMatch(e -> !LocalStore.isLocal(e.id));
     new AlertDialog.Builder(this)
         .setMessage(
             "선택한 "
                 + n
-                + "개 통화를 삭제할까요?\nDrive 오디오와 대화 정리가 휴지통으로 이동돼요.")
+                + "개 통화를 삭제할까요?\n" + CallDelete.notice(phone, cloud))
         .setNegativeButton("취소", null)
-        .setPositiveButton("삭제", (d, w) -> deleteSelectedCalls(picked))
+        .setPositiveButton(phone ? "영구 삭제 포함" : "휴지통으로", (d, w) -> deleteSelectedCalls(picked))
         .show();
   }
 
@@ -790,7 +792,8 @@ public final class InboxActivity extends ChatBase {
             .putExtra("date", it.startedAt)
             .putExtra("size", new java.io.File(it.path).length())
             .putExtra("owner", "")
-            .putExtra("noAuto", it.imported)
+            .putExtra("noAuto", it.imported || it.localOnly)
+            .putExtra("localRecording", it.localOnly)
             .putExtra("recording", true);
     startActivityForResult(i, ROOM_REC);
   }
@@ -835,7 +838,14 @@ public final class InboxActivity extends ChatBase {
     }
     recPool.execute(
         () -> {
-          List<File> files = Recordings.listUnregistered(InboxActivity.this);
+          List<File> files;
+          try {
+            files = Recordings.listUnregistered(InboxActivity.this);
+          } catch (IllegalStateException unavailable) {
+            ui(() -> new AlertDialog.Builder(this).setMessage("녹음 목록을 읽지 못해 불러오기와 자동 백업을 보류했어요.")
+                .setPositiveButton("확인", null).show());
+            return;
+          }
           ui(
               () -> {
                 if (isDestroyed() || isFinishing()) return;
@@ -891,6 +901,10 @@ public final class InboxActivity extends ChatBase {
     recPool.execute(
         () -> {
           int count = 0;
+          // 첫 파일의 재생 시간을 읽기 전에 선택한 경로 전체를 보호한다.
+          synchronized (Recordings.INDEX_LOCK) {
+            for (File f : picked) Recordings.reserve(InboxActivity.this, f);
+          }
           for (File f : picked) {
             try {
               if (!Recordings.importFile(InboxActivity.this, f).isEmpty()) count++;
@@ -954,9 +968,10 @@ public final class InboxActivity extends ChatBase {
       if (tab == 1) refreshRecordings();
     }
     String err = Recorder.error;
-    if (err != null && !err.isEmpty()) {
+    if (!Recorder.isRecording() && !Recorder.isFinalizing() && err != null && !err.isEmpty()
+        && !isFinishing() && !isDestroyed()) {
       Recorder.error = "";
-      toast(err);
+      new AlertDialog.Builder(this).setMessage(err).setPositiveButton("확인", null).show();
     }
     String discard = Recorder.lastDiscardReason();
     if (discard != null && !discard.isEmpty()) {
@@ -1658,6 +1673,11 @@ public final class InboxActivity extends ChatBase {
 
     // Search bar extras: voice search mic right next to the text field, plus IME search action.
     LinearLayout tools = (LinearLayout) query.getParent();
+    query.setHint("기기 내 검색");
+    TextView aiButton = action(tools, "AI 검색", "외부 AI 검색 범위 선택", this::chooseAiSearch);
+    aiButton.setSingleLine();
+    aiButton.setTextSize(13);
+    aiButton.setLayoutParams(new LinearLayout.LayoutParams(dp(64), dp(48)));
     TextView mic = action(tools, "", "음성 검색", this::listen);
     mic.setCompoundDrawablesWithIntrinsicBounds(0, android.R.drawable.ic_btn_speak_now, 0, 0);
     mic.setCompoundDrawableTintList(ColorStateList.valueOf(theme.ink));
@@ -1668,8 +1688,6 @@ public final class InboxActivity extends ChatBase {
         (v, actionId, event) -> {
           String q = query.getText().toString().trim();
           find(q);
-          PartnerQuery pq = PartnerQuery.parse(q);
-          if (pq.hasTerm()) runAiNow(pq.term, pq.partner);
           return true;
         });
 
@@ -1735,11 +1753,8 @@ public final class InboxActivity extends ChatBase {
       page.postDelayed(this::maybeOnboarding, 650);
     }
     // 위젯 원탭 녹음·알림 탭으로 들어오면 녹음 탭을 열고, 원탭이면 바로 녹음을 시작한다.
-    if (launch != null
-        && (launch.getBooleanExtra("autoRecord", false)
-            || launch.getBooleanExtra("openRecordTab", false))) {
-      final boolean auto = launch.getBooleanExtra("autoRecord", false);
-      launch.removeExtra("autoRecord");
+    final boolean auto = state == null && consumeWidgetStart(launch);
+    if (launch != null && (auto || launch.getBooleanExtra("openRecordTab", false))) {
       launch.removeExtra("openRecordTab");
       page.postDelayed(
           () -> {
@@ -2205,9 +2220,8 @@ public final class InboxActivity extends ChatBase {
     if (intent.getBooleanExtra("tutorial", false)) {
       page.postDelayed(() -> showTutorial(false), 500);
     }
-    boolean auto = intent.getBooleanExtra("autoRecord", false);
+    boolean auto = consumeWidgetStart(intent);
     if (auto || intent.getBooleanExtra("openRecordTab", false)) {
-      intent.removeExtra("autoRecord");
       intent.removeExtra("openRecordTab");
       page.postDelayed(
           () -> {
@@ -2298,6 +2312,17 @@ public final class InboxActivity extends ChatBase {
     Recorder.addListener(recListener);
     recListenerOn = true;
     Recorder.syncChunkPreference(this);
+    if (!Recorder.isStarting() && !Recorder.isRecording() && !Recorder.isFinalizing()) {
+      int pending = Recorder.recoveryCount(new File(getFilesDir(), "recording-recovery"));
+      if (pending > 0 && pending != shownRecoveryCount) {
+        shownRecoveryCount = pending;
+        Recorder.error = "";
+        new AlertDialog.Builder(this).setTitle("녹음 복구 대기")
+            .setMessage("중단되었거나 일부만 저장된 원음 " + pending
+                + "건이 앱 내부에 남아 있어요. 앱을 삭제하거나 데이터를 지우면 원음도 사라져요.")
+            .setPositiveButton("확인", null).show();
+      }
+    }
     AppTheme.Palette fresh = AppTheme.load(getSharedPreferences("vault", 0));
     if (theme == null || !fresh.key.equals(theme.key)) {
       theme = fresh;
@@ -2922,11 +2947,9 @@ public final class InboxActivity extends ChatBase {
     final String partner = pq.partner;
     final String keyword = pq.term;
     partnerFilter = partner;
-    if (!q.equals(aiQuery)) {
-      aiTimer.removeCallbacksAndMessages(null);
+    if (!AiSearch.queryKey(keyword, partner).equals(aiQuery)) {
       aiTicket++;
       aiLoading = false;
-      aiTried = false;
       aiQuery = "";
       aiCards.clear();
       if (aiPanel != null) aiPanel.removeAllViews();
@@ -2975,7 +2998,6 @@ public final class InboxActivity extends ChatBase {
       }
     }
     status.setText((partner.isEmpty() ? "검색 " : "@" + partner + " 검색 ") + shown.size() + "건");
-    scheduleAi(keyword, partner);
     final Drive d = drive;
     bodyLoading = true;
     updateSearchSkeleton();
@@ -3057,30 +3079,33 @@ public final class InboxActivity extends ChatBase {
   boolean aiSearchAllowed(String engine) {
     if (vault == null || engine == null || engine.isEmpty()) return false;
     return AiGuard.aiSearchAllowed(
-        isLocalOnly(), vault.online(), AiKeys.on(vault.p, engine), AiKeys.has(vault, engine));
+        NewCallPipeline.isLocalOnly(vault), vault.online(), AiKeys.on(vault.p, engine), AiKeys.has(vault, engine));
   }
 
-  void scheduleAi(String keyword, String partner) {
-    aiTimer.removeCallbacksAndMessages(null);
-    if (keyword == null || keyword.length() < 2) return;
-    String engine = aiEngine;
-    if (!aiSearchAllowed(engine)) return;
-    final String who = partner == null ? "" : partner;
-    final String aiKey = AiSearch.queryKey(keyword, who);
-    if (aiKey.equals(aiQuery) && (aiLoading || aiTried)) return;
-    final String asked = keyword;
-    aiTimer.postDelayed(() -> runAiNow(asked, who), 1100);
-  }
-
-  void runAiNow(String keyword, String partner) {
-    if (keyword == null || keyword.length() < 2) return;
+  void chooseAiSearch() {
+    PartnerQuery pq = PartnerQuery.parse(query.getText().toString().trim());
     final String engine = aiEngine;
-    if (!aiSearchAllowed(engine)) return;
+    if (!pq.hasTerm() || pq.term.length() < 2 || !aiSearchAllowed(engine)) {
+      new AlertDialog.Builder(this).setMessage("두 글자 이상 입력해 주세요. 외부 검색은 Drive 연결과 온라인 상태, 켜진 AI 엔진이 필요해요.")
+          .setPositiveButton("확인", null).show();
+      return;
+    }
+    new AlertDialog.Builder(this)
+        .setTitle(EngineSettings.name(engine) + "에 검색어와 일치 자료 전송")
+        .setItems(new String[]{"검색어와 일치하는 요약만 전송", "검색어와 일치하는 요약과 대사 일부 전송"},
+            (dialog, which) -> {
+              if (AiSearch.sameQuery(query.getText().toString(), pq.term, pq.partner))
+                runAiNow(pq.term, pq.partner, engine, which == 1);
+            })
+        .setNegativeButton("기기 내 검색 유지", null).show();
+  }
+
+  void runAiNow(String keyword, String partner, String engine, boolean dialogue) {
+    if (!aiSearchAllowed(engine) || aiLoading) return;
+    final long generation = AiGuard.generation(engine);
     final String who = partner == null ? "" : partner;
     final String aiKey = AiSearch.queryKey(keyword, who);
-    if (aiKey.equals(aiQuery) && (aiLoading || aiTried)) return;
     aiQuery = aiKey;
-    aiTried = true;
     aiLoading = true;
     final int ticket = ++aiTicket;
     final List<Entry> snapshot = new ArrayList<>(all);
@@ -3095,10 +3120,15 @@ public final class InboxActivity extends ChatBase {
             List<Entry> pool = new ArrayList<>();
             for (Entry e : snapshot)
               if (who.isEmpty() || partnerMatches(who, e)) pool.add(e);
-            List<AiSearch.Candidate> candidates = buildCandidates(pool, asked, cfg.maxCandidates);
+            List<AiSearch.Candidate> candidates = buildCandidates(pool, asked, cfg.maxCandidates, dialogue);
+            if (ticket != aiTicket) return;
+            if (generation != AiGuard.generation(engine)) throw new IOException("AI disabled");
             String keyStr = AiKeys.get(vault, engine);
             List<AiSearch.Picked> picked =
-                AiSearch.search(AiSearch.HTTP, engine, keyStr, cfg, asked, candidates);
+                candidates.isEmpty() ? Collections.emptyList() :
+                    AiSearch.search(AiGuard.client(AiSearch.HTTP, vault, engine, keyStr, false,
+                        () -> ticket == aiTicket && generation == AiGuard.generation(engine)),
+                        engine, keyStr, cfg, asked, candidates);
             Map<String, AiSearch.Candidate> byRef = new HashMap<>();
             for (AiSearch.Candidate c : candidates) byRef.put(c.ref, c);
             final List<AiCard> cards = new ArrayList<>();
@@ -3141,45 +3171,32 @@ public final class InboxActivity extends ChatBase {
         });
   }
 
-  List<AiSearch.Candidate> buildCandidates(List<Entry> snapshot, String q, int max) {
+  List<AiSearch.Candidate> buildCandidates(List<Entry> snapshot, String q, int max, boolean dialogue) {
     String[] words = q.toLowerCase(Locale.ROOT).trim().split("\\s+");
-    Map<String, Integer> scores = new HashMap<>();
+    Map<String, String> summaries = new HashMap<>();
     Map<String, String> snippets = new HashMap<>();
+    List<Entry> pool = new ArrayList<>();
     for (Entry e : snapshot) {
-      String cached = cachedText(e);
-      String title = (e.title + " " + e.name).toLowerCase(Locale.ROOT);
-      String summary = e.summary == null ? "" : e.summary;
-      String preview = e.preview == null ? "" : e.preview;
-      String hay = (summary + " " + preview).toLowerCase(Locale.ROOT);
-      String full = cached == null ? "" : cached.toLowerCase(Locale.ROOT);
-      int score = 0;
-      for (String w : words) {
-        if (w.isEmpty()) continue;
-        if (title.contains(w)) score += 4;
-        if (hay.contains(w)) score += 2;
-        if (!full.isEmpty() && full.contains(w)) score += 3;
-      }
-      scores.put(e.id, score);
-      snippets.put(e.id, buildSnippet(e, cached, words));
+      String summary = AiSearch.matchingText(e.summary, words);
+      String snippet = dialogue ? buildSnippet(e, cachedText(e), words) : "";
+      if (summary.isEmpty() && snippet.isEmpty()) continue;
+      summaries.put(e.id, summary);
+      snippets.put(e.id, snippet);
+      pool.add(e);
     }
-    List<Entry> pool = new ArrayList<>(snapshot);
-    pool.sort(
-        (a, b) -> {
-          int c = Integer.compare(scores.getOrDefault(b.id, 0), scores.getOrDefault(a.id, 0));
-          return c != 0 ? c : Long.compare(b.date, a.date);
-        });
-    int limit = Math.max(5, Math.min(40, max));
+    pool.sort((a, b) -> {
+      int c = Boolean.compare(summaries.get(a.id).isEmpty(), summaries.get(b.id).isEmpty());
+      return c != 0 ? c : Long.compare(b.date, a.date);
+    });
+    int limit = Math.max(1, Math.min(40, max));
     List<AiSearch.Candidate> out = new ArrayList<>();
     for (Entry e : pool) {
       if (out.size() >= limit) break;
-      if (out.size() >= 10 && scores.getOrDefault(e.id, 0) == 0) break;
       out.add(
           new AiSearch.Candidate(
               "c" + (out.size() + 1),
               e.id,
-              AliasStore.display(this, e.title),
-              e.when,
-              e.summary == null ? "" : e.summary,
+              "", "", summaries.get(e.id),
               snippets.get(e.id)));
     }
     return out;
@@ -3191,25 +3208,17 @@ public final class InboxActivity extends ChatBase {
       StringBuilder sb = new StringBuilder();
       for (Transcript.Line l : t.lines) {
         if (sb.length() > 200) break;
-        String lower = l.body.toLowerCase(Locale.ROOT);
-        boolean hit = false;
-        for (String w : words)
-          if (!w.isEmpty() && lower.contains(w)) {
-            hit = true;
-            break;
-          }
-        if (hit || sb.length() == 0) {
+        String match = AiSearch.matchingText(l.body, words);
+        if (!match.isEmpty()) {
           if (sb.length() > 0) sb.append(" ");
           sb.append(l.stamp.isEmpty() ? "" : l.stamp + " ");
-          sb.append(l.who.isEmpty() ? "" : l.who + ": ");
-          sb.append(l.body);
+          sb.append(match);
         }
       }
       String s = sb.toString().trim();
       if (!s.isEmpty()) return s.length() > 240 ? s.substring(0, 240) + "…" : s;
     }
-    if (e.summary != null && !e.summary.isEmpty()) return e.summary;
-    return e.preview == null ? "" : e.preview;
+    return "";
   }
 
   void renderAi(List<AiCard> cards) {
@@ -3353,7 +3362,6 @@ public final class InboxActivity extends ChatBase {
     aiTicket++;
     timer.removeCallbacksAndMessages(null);
     saver.removeCallbacksAndMessages(null);
-    aiTimer.removeCallbacksAndMessages(null);
     recTicker.removeCallbacksAndMessages(null);
     if (recListenerOn) {
       Recorder.removeListener(recListener);
@@ -3369,5 +3377,12 @@ public final class InboxActivity extends ChatBase {
     prefetchPool.shutdownNow();
     aliasPool.shutdownNow();
     super.onDestroy();
+  }
+
+  private boolean consumeWidgetStart(Intent intent) {
+    if (!(this instanceof WidgetRecordingActivity) || intent == null
+        || !RecorderWidgetProvider.ACTION_AUTO_RECORD.equals(intent.getAction())) return false;
+    intent.setAction(null);
+    return true;
   }
 }

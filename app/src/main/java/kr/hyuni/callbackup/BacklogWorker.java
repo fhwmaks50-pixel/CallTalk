@@ -94,6 +94,7 @@ public final class BacklogWorker extends Worker {
       int budget = BacklogPolicy.allowedThisRun(BacklogPolicy.remaining(count, cap), BacklogPolicy.MAX_PER_RUN);
       int done = 0;
       for (JSONObject month : months) {
+        if (!shareAllowed(d, month.getString("id"))) continue;
         if (done >= budget || !stillActive()) break;
         String parent = month.getString("id");
         Set<String> txtStems = new HashSet<>(), txtAudioIds = new HashSet<>();
@@ -145,15 +146,9 @@ public final class BacklogWorker extends Worker {
     }
   }
 
-  // 백업 작업자와 같은 공유 폴더 안전장치(v2.9 ShareCheck, 24시간 캐시).
+  // 백업 작업자와 같은 공유 폴더 안전장치(v2.9 ShareCheck, 계정과 폴더별로 매번 확인).
   boolean shareAllowed(Drive d, String rootId) throws Exception {
-    if (v.p.getBoolean("allowSharedBackup", false)) return true;
-    long now = System.currentTimeMillis(), audited = v.p.getLong("shareAuditAt", 0);
-    boolean freshAudit = now - audited < DAY && audited <= now;
-    boolean shared = freshAudit ? v.p.getBoolean("shareShared", false) : d.sharedWithOthers(rootId);
-    if (!freshAudit)
-      v.p.edit().putLong("shareAuditAt", now).putBoolean("shareShared", shared).apply();
-    return !shared;
+    return d.shareAllowed(rootId);
   }
 
   static long recorded(JSONObject o) {
@@ -300,20 +295,20 @@ public final class BacklogWorker extends Worker {
       try {
         String text;
         if (EngineSettings.GEMINI.equals(engine)) {
-          Gemini gem = new Gemini(d.http, secret, PromptStore.get(c), hint);
+          Gemini gem = new Gemini(AiGuard.client(d.http, v, EngineSettings.GEMINI, secret), secret, PromptStore.get(c), hint);
           try {
             text = gem.transcribe(audio);
           } finally {
             rememberGeminiDeletes(gem.failedDeletes);
           }
         } else if (EngineSettings.GROQ.equals(engine)) {
-          text = SpeechEngines.transcribeGroq(d.http, secret, audio);
+          text = SpeechEngines.transcribeGroq(AiGuard.client(d.http, v, engine, secret), secret, audio);
         } else if (EngineSettings.DEEPGRAM.equals(engine)) {
-          text = SpeechEngines.transcribeDeepgram(d.http, secret, audio);
+          text = SpeechEngines.transcribeDeepgram(AiGuard.client(d.http, v, engine, secret), secret, audio);
         } else {
           text =
               SpeechEngines.transcribeOpenai(
-                  d.http, secret, Vault.MODELS[v.p.getInt("model", 0)], audio, hint);
+                  AiGuard.client(d.http, v, engine, secret), secret, Vault.MODELS[v.p.getInt("model", 0)], audio, hint);
         }
         // v1.2.0: 낯선 화자 라벨(상담원·어머니·Speaker 1 등)은 여기서 정규화한다.
         String normalized = Continuous.normalizeSpeakers(text);

@@ -56,7 +56,7 @@ final class NewCallPipeline {
           String title = Transcript.contact(audioName);
           if (ContactAliases.isPhoneOnly(title)
               && !AliasStore.hasAlias(c, title)
-              && !AliasStore.isInContacts(c, title)) {
+              && AliasStore.confirmedUnsaved(c, title)) {
             CallerNameSuggester.suggest(c, v, title, current, true);
           }
         } catch (Exception ignored) {
@@ -82,7 +82,7 @@ final class NewCallPipeline {
       String transcript = SummaryBackfillPolicy.transcriptForAi(current);
       if (transcript.isEmpty()) return current;
       String system = SummaryBackfillPolicy.systemPrompt(PromptStore.get(c));
-      String reply = SummaryBackfill.ask(engine, secret, system, transcript);
+      String reply = SummaryBackfill.ask(v, engine, secret, system, transcript);
       String summary = SummaryBackfillPolicy.parseReply(reply);
       if (summary.isEmpty()) return current;
       String next = SummaryBackfillPolicy.replaceSummary(current, summary);
@@ -92,9 +92,9 @@ final class NewCallPipeline {
         return current;
       String owner = v.owner();
       long stamp = EditStamp.get(c, txtId);
-      if (PendingQueue.find(c, owner, txtId) != null) return current;
+      if (PendingQueue.blocksWrite(c, owner, txtId)) return current;
       d.replaceText(txtId, current, next);
-      if (PendingQueue.find(c, owner, txtId) != null || EditStamp.get(c, txtId) != stamp)
+      if (PendingQueue.blocksWrite(c, owner, txtId) || EditStamp.get(c, txtId) != stamp)
         return current;
       SummaryBackfill.updateLocalCache(c, owner, txtId, audioName, next, meta(d, txtId));
       v.log("새 통화 요약 정리 · " + audioName);
@@ -120,11 +120,11 @@ final class NewCallPipeline {
       String hint =
           VocabDict.hint(v.p.getString(VocabDict.PREF, ""), Transcript.contact(audioName));
       String system = ContextCorrect.systemPrompt(cfg, hint);
-      List<ContextCorrect.Change> changes = ContextCorrector.ask(engine, key, system, current);
+      List<ContextCorrect.Change> changes = ContextCorrector.ask(v, engine, key, system, current);
       ContextCorrect.Result res = ContextCorrect.apply(current, changes);
       long stamp = EditStamp.get(c, txtId);
       boolean edited =
-          PendingQueue.find(c, owner, txtId) != null || EditStamp.get(c, txtId) != stamp;
+          PendingQueue.blocksWrite(c, owner, txtId) || EditStamp.get(c, txtId) != stamp;
       if (res.changed() && !edited) {
         d.replaceText(txtId, current, res.text);
         SummaryBackfill.updateLocalCache(

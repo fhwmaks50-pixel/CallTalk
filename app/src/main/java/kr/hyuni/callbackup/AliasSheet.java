@@ -119,7 +119,7 @@ final class AliasSheet {
     s.add(aiHead, 4);
 
     TextView aiCaption = new TextView(room);
-    aiCaption.setText("녹음 파일(오디오)은 보내지 않고 이 통화의 대화 글만 읽어요.");
+    aiCaption.setText("일반 추천은 전화번호를 가린 대화 글만 보내요. 번호 자동 조회는 별도 동의가 필요해요.");
     aiCaption.setTextSize(13);
     aiCaption.setTextColor(pal.sub);
     s.add(aiCaption, 8);
@@ -153,8 +153,18 @@ final class AliasSheet {
       s.add(autoNote, 4);
       autoSwitch.setOnCheckedChangeListener(
           (b, on) -> {
-            PhoneLookup.setEnabled(vault, on);
-            autoNote.setText(on ? noteOn : noteOff);
+            if (!on) {
+              PhoneLookup.setEnabled(vault, false);
+              autoNote.setText(noteOff);
+              return;
+            }
+            new android.app.AlertDialog.Builder(room).setTitle("번호 자동 조회를 허용할까요?")
+                .setMessage(PhoneLookup.DISCLOSURE)
+                .setNegativeButton("취소", null)
+                .setPositiveButton("허용", (dialog, which) -> {
+                  PhoneLookup.setEnabled(vault, true);
+                  autoNote.setText(noteOn);
+                }).setOnDismissListener(d -> autoSwitch.setChecked(PhoneLookup.enabled(vault.p))).show();
           });
     }
 

@@ -65,7 +65,7 @@ final class CallerNameSuggester {
     if (!ContactAliases.isPhoneOnly(rawTitle)) return new Outcome();
     Context c = context.getApplicationContext();
     if (automatic) {
-      if (AliasStore.hasAlias(c, rawTitle) || AliasStore.isInContacts(c, rawTitle))
+      if (AliasStore.hasAlias(c, rawTitle) || !AliasStore.confirmedUnsaved(c, rawTitle))
         return new Outcome();
     }
     String blocked = blockedReason(c, v);
@@ -82,7 +82,7 @@ final class CallerNameSuggester {
     if (secret.isEmpty()) return new Outcome(null, "AI 엔진 키를 먼저 연결해 주세요");
     // v1.2.0: 1순위 — AI 자동 조회 토글이 켜져 있으면 Gemini 구글 검색으로 번호의 상호명을 먼저 확인한다.
     // 웹에서 상호명이 확실히 확인되면 대화 내용 기반 AI 추천(추측)은 생략한다.
-    if (PhoneLookup.enabled(v.p)) {
+    if (PhoneLookup.enabled(v.p) && AliasStore.confirmedUnsaved(c, rawTitle)) {
       String confirmed = PhoneLookup.confirm(v, rawTitle);
       if (!confirmed.isEmpty()) {
         List<String> found = Collections.singletonList(confirmed);
@@ -96,10 +96,10 @@ final class CallerNameSuggester {
 
     boolean business = ContactAliases.isTollFreeOrBusiness(rawTitle);
     String system = ContactAliases.buildSystemPrompt(business);
-    String user = ContactAliases.buildUserPrompt(rawTitle, business, transcript);
+    String user = ContactAliases.privatePrompt(business, transcript);
     String reply;
     try {
-      reply = SummaryBackfill.ask(engine, secret, system, user);
+      reply = SummaryBackfill.ask(v, engine, secret, system, user);
     } catch (Exception e) {
       String msg = String.valueOf(e.getMessage());
       if (msg.contains("429"))

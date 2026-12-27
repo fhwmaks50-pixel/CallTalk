@@ -150,15 +150,17 @@ final class Gemini {
       if (partial) normalized = markPartial(normalized);
       return normalized;
     } finally {
-      // 평소에는 지금 클라이언트로 지우고, 백업 중단 인터셉터가 막으면 삭제 전용 클라이언트로 한 번 더 시도한다.
+      // 백업 중단과 분리된 정리 요청도 키·엔진·개인정보 검사는 유지한다.
       boolean deleted = false;
       try (Response ignored = client.newCall(api("/v1beta/" + name).delete().build()).execute()) {
         deleted = true;
       } catch (IOException ignored) {
       }
       if (!deleted) {
+        OkHttpClient.Builder cleanup = client.newBuilder();
+        cleanup.interceptors().removeIf(i -> i instanceof DriveAuth);
         try (Response r =
-            CLEANUP.newCall(api("/v1beta/" + name).delete().build()).execute()) {
+            cleanup.build().newCall(api("/v1beta/" + name).delete().build()).execute()) {
           deleted = r.isSuccessful() || r.code() == 404;
         } catch (IOException ignored) {
         }
@@ -168,11 +170,11 @@ final class Gemini {
   }
 
   // 대기열에 남은 임시 파일 정리를 다시 시도한다.
-  static boolean retryDelete(String name, String key) {
+  static boolean retryDelete(Vault v, String name, String key) {
     if (name == null || !name.matches("files/[a-zA-Z0-9_-]+") || key == null || key.isEmpty())
       return false;
     try (Response r =
-        CLEANUP
+        AiGuard.client(CLEANUP, v, EngineSettings.GEMINI, key)
             .newCall(
                 new Request.Builder()
                     .url(ORIGIN + "/v1beta/" + name)

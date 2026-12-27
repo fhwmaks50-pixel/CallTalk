@@ -228,15 +228,13 @@ final class AliasStore {
                   null,
                   null,
                   null)) {
-        if (cur != null) {
-          while (cur.moveToNext()) {
-            String value = cur.getString(0);
-            String number = ContactAliases.normalizePhoneKey(value);
-            if (!number.isEmpty()) out.add(number);
-          }
+        if (cur == null) return null;
+        while (cur.moveToNext()) {
+          String number = ContactAliases.normalizePhoneKey(cur.getString(0));
+          if (!number.isEmpty()) out.add(number);
         }
       } catch (Exception ignored) {
-        // 조회 실패는 '연락처에 없는 번호'와 같이 다룬다.
+        return null;
       }
       contactNumbers = out;
       return out;
@@ -247,6 +245,18 @@ final class AliasStore {
     if (c == null || !Profiles.allowed(c)) return false;
     String number = ContactAliases.normalizePhoneKey(raw);
     if (number.isEmpty()) return false;
-    return contactNumbers(c).contains(number);
+    Set<String> known = contactNumbers(c);
+    return known != null && known.contains(number);
+  }
+
+  static boolean confirmedUnsaved(Context c, String raw) {
+    if (c == null || !Profiles.allowed(c)) return false;
+    String number = ContactAliases.normalizePhoneKey(raw);
+    Set<String> known = contactNumbers(c);
+    return confirmedUnsaved(known, number);
+  }
+
+  static boolean confirmedUnsaved(Set<String> known, String number) {
+    return !number.isEmpty() && known != null && !known.contains(number);
   }
 }

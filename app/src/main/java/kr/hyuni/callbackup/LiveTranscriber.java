@@ -242,7 +242,9 @@ final class LiveTranscriber {
 
   // ───────────────────────── 인스턴스(녹음 중에만 산다) ─────────────────────────
 
-  private final String engine, key, openaiModel, baseStatus;
+  private final String engine, openaiModel, baseStatus;
+  private final Vault vault;
+  private final long generation;
   private final PromptConfig cfg;
   private final String hint;
   private final File cacheDir;
@@ -255,12 +257,11 @@ final class LiveTranscriber {
   private volatile boolean chunkOn;
   private String status;
   private int failures;
-  private boolean engineOff;
+  private volatile boolean engineOff;
   private volatile boolean finished;
 
   static LiveTranscriber start(Vault v, File cacheDir, Runnable onChange) {
     String engine = "";
-    String key = "";
     String openaiModel = Vault.MODELS[0];
     PromptConfig cfg = PromptConfig.defaults();
     String hint = "";
@@ -276,13 +277,10 @@ final class LiveTranscriber {
         }
         if (whisperReady) {
           engine = EngineSettings.WHISPER;
-          key = "whisper"; // 온디바이스라 비밀 키 없음
-        } else {
+        } else if (!NewCallPipeline.isLocalOnly(v)) {
           String ready = AiKeys.firstReady(v);
           if (!ready.isEmpty() && !EngineSettings.WHISPER.equals(ready) && AiKeys.ready(v, ready)) {
             engine = ready;
-            key = AiKeys.get(v, ready);
-            if (key.isEmpty()) engine = "";
           }
         }
         int mi = v.p.getInt("model", 0);
@@ -293,14 +291,13 @@ final class LiveTranscriber {
       }
     } catch (Exception ignored) {
       engine = "";
-      key = "";
     }
-    return new LiveTranscriber(engine, key, openaiModel, cfg, hint, cacheDir, onChange, chunkOn);
+    return new LiveTranscriber(engine, v, openaiModel, cfg, hint, cacheDir, onChange, chunkOn);
   }
 
   private LiveTranscriber(
       String engine,
-      String key,
+      Vault vault,
       String openaiModel,
       PromptConfig cfg,
       String hint,
@@ -308,14 +305,15 @@ final class LiveTranscriber {
       Runnable onChange,
       boolean chunkOn) {
     this.engine = engine == null ? "" : engine;
-    this.key = key == null ? "" : key;
+    this.vault = vault;
+    this.generation = AiGuard.generation(this.engine);
     this.openaiModel = openaiModel == null ? Vault.MODELS[0] : openaiModel;
     this.cfg = cfg == null ? PromptConfig.defaults() : cfg;
     this.hint = hint == null ? "" : hint;
     this.cacheDir = cacheDir;
     this.onChange = onChange;
     this.chunkOn = chunkOn;
-    if (this.engine.isEmpty() || this.key.isEmpty()) {
+    if (this.engine.isEmpty()) {
       this.baseStatus = "키가 없어 녹음만 진행 중이에요";
     } else {
       this.baseStatus = EngineSettings.name(this.engine) + "로 1분마다 전사하고 있어요";
@@ -437,13 +435,16 @@ final class LiveTranscriber {
   private String transcribe(String engineId, File f) throws Exception {
     // 온디바이스 whisper_jni 가 붙으면 이 경로를 가장 먼저 쓴다.
     if (EngineSettings.WHISPER.equals(engineId)) return transcribeWhisper(f);
+    if (!allowed()) throw new IOException("AI disabled");
+    String key = AiKeys.get(vault, engineId);
+    okhttp3.OkHttpClient http = AiGuard.client(Drive.HTTP, vault, engineId, key, false, this::allowed);
     if (EngineSettings.DEEPGRAM.equals(engineId))
-      return SpeechEngines.transcribeDeepgram(Drive.HTTP, key, f);
+      return SpeechEngines.transcribeDeepgram(http, key, f);
     if (EngineSettings.GROQ.equals(engineId))
-      return SpeechEngines.transcribeGroq(Drive.HTTP, key, f);
+      return SpeechEngines.transcribeGroq(http, key, f);
     if (EngineSettings.OPENAI.equals(engineId))
-      return SpeechEngines.transcribeOpenai(Drive.HTTP, key, openaiModel, f, hint);
-    return new Gemini(Drive.HTTP, key, cfg, hint).transcribe(f);
+      return SpeechEngines.transcribeOpenai(http, key, openaiModel, f, hint);
+    return new Gemini(http, key, cfg, hint).transcribe(f);
   }
 
   // 온디바이스 whisper.cpp 전사 훅. 현재 빌드에는 whisper_jni(.so)가 없어 LocalModel.engineReady() 가
@@ -514,5 +515,17 @@ final class LiveTranscriber {
     } catch (Exception e) {
       pending.decrementAndGet();
     }
+  }
+
+  private boolean allowed() {
+    return chunkOn && !engineOff && vault != null && chunkEnabled(vault.p)
+        && generation == AiGuard.generation(engine) && !NewCallPipeline.isLocalOnly(vault);
+  }
+
+  synchronized void revoke(String changed) {
+    if (!changed.equals(engine)) return;
+    engineOff = true;
+    queue.shutdownNow();
+    status = "전사 설정 변경 · 녹음만 진행 중이에요";
   }
 }

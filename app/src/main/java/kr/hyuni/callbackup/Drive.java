@@ -115,7 +115,11 @@ final class Drive {
   }
 
   String request(Request.Builder b, String key) throws Exception {
-    try (Response r = http.newCall(b.header("Authorization", "Bearer " + key).build()).execute()) {
+    return request(http, b, key);
+  }
+
+  private String request(OkHttpClient client, Request.Builder b, String key) throws Exception {
+    try (Response r = client.newCall(b.header("Authorization", "Bearer " + key).build()).execute()) {
       if (!r.isSuccessful()) throw new IOException("HTTP " + r.code());
       return r.body().string();
     }
@@ -161,6 +165,7 @@ final class Drive {
                     + id
                     + "?uploadType=media&fields=id")
             .patch(RequestBody.create(MediaType.get("text/plain; charset=utf-8"), next));
+    requireDestination(meta(id).getJSONArray("parents").getString(0));
     if (tag != null && !tag.startsWith("W/")) b.header("If-Match", tag);
     if (!id.equals(new JSONObject(call(b)).getString("id")) || !next.equals(read(id)))
       throw new IOException("conflict");
@@ -228,6 +233,7 @@ final class Drive {
     if (dirs.size() > 1) throw new IOException("folders");
     if (!dirs.isEmpty()) return dirs.get(0).getString("id");
     if (!create) return null;
+    if (!"root".equals(parent) && !shareAllowed(parent)) throw new IOException("shared");
     return new JSONObject(
             call(
                 new Request.Builder()
@@ -239,6 +245,7 @@ final class Drive {
   }
 
   String upload(JSONObject info, RequestBody data) throws Exception {
+    requireDestination(info.getJSONArray("parents").getString(0));
     MultipartBody body =
         new MultipartBody.Builder()
             .setType(MediaType.get("multipart/related"))
@@ -269,6 +276,7 @@ final class Drive {
   }
 
   String openUpload(JSONObject info, String mime, long length) throws Exception {
+    requireDestination(info.getJSONArray("parents").getString(0));
     Request req =
         new Request.Builder()
             .url(
@@ -351,16 +359,42 @@ final class Drive {
 
   // 백업 폴더가 나 외의 사람/링크와 공유됐는지 확인한다(상속된 공개 권한 포함).
   boolean sharedWithOthers(String folderId) throws Exception {
-    JSONObject r =
-        new JSONObject(
-            call(
-                new Request.Builder()
-                    .url(
-                        BASE
-                            + "/"
-                            + folderId
-                            + "/permissions?fields=permissions(type,role,emailAddress,domain)&supportsAllDrives=true")));
-    return ShareCheck.sharedWithOthers(r.optJSONArray("permissions"), owner);
+    HttpUrl url = HttpUrl.get(BASE + "/" + folderId + "/permissions");
+    String next = "";
+    boolean own = false;
+    do {
+      HttpUrl.Builder page = url.newBuilder()
+          .addQueryParameter("fields", "nextPageToken,permissions(type,role,emailAddress,domain)")
+          .addQueryParameter("supportsAllDrives", "true");
+      if (!next.isEmpty()) page.addQueryParameter("pageToken", next);
+      JSONObject r = new JSONObject(call(new Request.Builder().url(page.build())));
+      JSONArray permissions = r.getJSONArray("permissions");
+      if (ShareCheck.sharedWithOthers(permissions, owner)) return true;
+      for (int i = 0; i < permissions.length(); i++) {
+        JSONObject permission = permissions.getJSONObject(i);
+        if (!ShareCheck.isOwn(permission, owner)) return true;
+        own |= "owner".equals(permission.getString("role"));
+      }
+      next = r.optString("nextPageToken", "");
+    } while (!next.isEmpty());
+    return !own;
+  }
+
+  boolean shareAllowed(String folderId) throws Exception {
+    Vault v = new Vault(context);
+    return owner.equals(v.owner()) && folderId != null && !folderId.isEmpty()
+        && (v.p.getBoolean("allowSharedBackup", false) || !sharedWithOthers(folderId));
+  }
+
+  // 경로 캐시를 신뢰하지 않고 실제 부모와 현재 계정의 백업 루트를 확인한다.
+  void requireDestination(String month) throws Exception {
+    if (!shareAllowed(month)) throw new IOException("shared");
+    JSONObject actual = meta(month);
+    if (actual.getBoolean("trashed") || !DIR.equals(actual.getString("mimeType")))
+      throw new IOException("folders");
+    String parent = actual.getJSONArray("parents").getString(0);
+    if (!shareAllowed(parent) || !parent.equals(folder("root", ROOT, false))
+        || !owner.equals(new Vault(context).owner())) throw new IOException("shared");
   }
 
   // Streams a recording (audio) to a local cache file for single-call re-transcription.
@@ -397,7 +431,7 @@ final class Drive {
             .build();
     String s =
         new JSONObject(
-                request(
+                request(AiGuard.client(http, new Vault(context), EngineSettings.OPENAI, key),
                     new Request.Builder()
                         .url("https://api.openai.com/v1/audio/transcriptions")
                         .post(body),

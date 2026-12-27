@@ -224,8 +224,14 @@ final class SummaryBackfill {
   // ── 글 전용 AI 요약 호출 ─────────────────────────────────────────────────
 
   // 오디오·파일은 보내지 않고 대화 글과 지침만 사용자의 키로 보낸다.
-  static String ask(String engine, String key, String system, String transcript)
+  static String ask(Vault v, String engine, String key, String system, String transcript)
       throws Exception {
+    return ask(v, engine, key, system, transcript, false);
+  }
+
+  static String ask(Vault v, String engine, String key, String system, String transcript, boolean confirmed)
+      throws Exception {
+    OkHttpClient guarded = AiGuard.client(HTTP, v, engine, key, confirmed, () -> true);
     if (engine == null || key == null || key.isEmpty()) throw new IOException("empty");
     if (EngineSettings.GEMINI.equals(engine)) {
       JSONObject payload =
@@ -245,23 +251,23 @@ final class SummaryBackfill {
               .put("generationConfig", new JSONObject().put("temperature", 0));
       JSONObject result;
       try {
-        result = AiSearch.generate(HTTP, key, Continuous.PRIMARY, payload);
+        result = AiSearch.generate(guarded, key, Continuous.PRIMARY, payload);
       } catch (IOException e) {
         if (!Continuous.fallback(String.valueOf(e.getMessage()))) throw e;
-        result = AiSearch.generate(HTTP, key, Continuous.SECONDARY, payload);
+        result = AiSearch.generate(guarded, key, Continuous.SECONDARY, payload);
       }
       return AiSearch.extractGemini(result);
     }
     if (EngineSettings.GROQ.equals(engine)) {
-      return chat(GROQ_CHAT_URL, GROQ_CHAT_MODEL, key, system, transcript);
+      return chat(guarded, GROQ_CHAT_URL, GROQ_CHAT_MODEL, key, system, transcript);
     }
     if (EngineSettings.OPENAI.equals(engine)) {
-      return chat(AiSearch.OPENAI_CHAT_URL, AiSearch.OPENAI_MODEL, key, system, transcript);
+      return chat(guarded, AiSearch.OPENAI_CHAT_URL, AiSearch.OPENAI_MODEL, key, system, transcript);
     }
     throw new IOException("engine");
   }
 
-  static String chat(String url, String model, String key, String system, String transcript)
+  static String chat(OkHttpClient guarded, String url, String model, String key, String system, String transcript)
       throws Exception {
     JSONObject payload =
         new JSONObject()
@@ -278,7 +284,7 @@ final class SummaryBackfill {
             .header("Authorization", "Bearer " + key)
             .post(RequestBody.create(Gemini.JSON, payload.toString()))
             .build();
-    try (Response r = HTTP.newCall(req).execute()) {
+    try (Response r = guarded.newCall(req).execute()) {
       String body = r.body() == null ? "" : r.body().string();
       if (!r.isSuccessful()) throw new IOException("HTTP " + r.code());
       return new JSONObject(body)

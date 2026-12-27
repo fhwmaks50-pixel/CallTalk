@@ -91,11 +91,14 @@ final class ContextCorrector {
   }
 
   // 하루 사용 횟수를 원자적으로 하나 확보한다. 즉시 작업과 주기 작업이 겹쳐도 한도 안에서만 쓴다.
+  static boolean canClaim(boolean enabled, int count) {
+    return enabled && count >= 0 && count < DAILY_LIMIT;
+  }
+
   static synchronized boolean claimSlot(Vault v, String today) {
     int count = today.equals(v.p.getString(DAY_KEY, "")) ? v.p.getInt(DAY_COUNT, 0) : 0;
-    if (count >= DAILY_LIMIT) return false;
-    v.p.edit().putString(DAY_KEY, today).putInt(DAY_COUNT, count + 1).apply();
-    return true;
+    if (!canClaim(enabled(v.p), count)) return false;
+    return v.p.edit().putString(DAY_KEY, today).putInt(DAY_COUNT, count + 1).commit();
   }
 
   static int run(Context context, int maxPerRun) {
@@ -115,11 +118,9 @@ final class ContextCorrector {
     if (!enabled(v.p) || !v.online() || localOnly) return 0;
     String engine = AiKeys.searchEngine(v);
     if (engine == null || engine.isEmpty()) return 0;
-    String key = AiKeys.get(v, engine);
-    if (key.isEmpty()) return 0;
+    long generation = AiGuard.generation(engine);
     String owner = v.owner();
     if (owner.isEmpty()) return 0;
-    String today = java.time.LocalDate.now().toString();
 
     List<InboxCache.Item> items =
         InboxCache.load(new File(c.getFilesDir(), "inbox_cache.json"), owner);
@@ -151,22 +152,23 @@ final class ContextCorrector {
       String system = ContextCorrect.systemPrompt(cfg, hint);
       List<ContextCorrect.Change> changes;
       try {
-        if (!claimSlot(v, today)) break;
-        changes = ask(engine, key, system, raw);
+        if (!owner.equals(v.owner()) || generation != AiGuard.generation(engine)) break;
+        changes = ask(v, engine, AiKeys.get(v, engine), system, raw);
+        if (generation != AiGuard.generation(engine)) break;
       } catch (Exception e) {
         String msg = String.valueOf(e.getMessage());
-        if (msg.matches("Gemini (401|403|429)|HTTP (401|403|429)")) break;
+        if (msg.startsWith("AI ") || msg.matches("Gemini (401|403|429)|HTTP (401|403|429)")) break;
         done.edit().putBoolean(mark, true).apply();
         continue;
       }
       done.edit().putBoolean(mark, true).apply();
       processed++;
       // 응답을 기다리는 동안 사용자가 이 통화를 직접 고쳤으면 자동 적용하지 않는다.
-      if (PendingQueue.find(c, owner, item.id) != null || EditStamp.get(c, item.id) != startStamp)
+      if (PendingQueue.blocksWrite(c, owner, item.id) || EditStamp.get(c, item.id) != startStamp)
         continue;
       ContextCorrect.Result res = ContextCorrect.apply(raw, changes);
       if (res.changed()) {
-        if (PendingQueue.find(c, owner, item.id) != null || EditStamp.get(c, item.id) != startStamp)
+        if (PendingQueue.blocksWrite(c, owner, item.id) || EditStamp.get(c, item.id) != startStamp)
           continue;
         commit(c, v, item, raw, res.text);
       }
@@ -202,8 +204,11 @@ final class ContextCorrector {
     }
   }
 
-  static List<ContextCorrect.Change> ask(String engine, String key, String system, String raw)
+  static List<ContextCorrect.Change> ask(Vault v, String engine, String key, String system, String raw)
       throws Exception {
+    if (!enabled(v.p) || !AiGuard.current(v, engine, key, false)
+        || !claimSlot(v, java.time.LocalDate.now().toString())) throw new IOException("AI disabled");
+    OkHttpClient guarded = AiGuard.client(HTTP, v, engine, key, false, () -> enabled(v.p));
     String reply;
     if (EngineSettings.GEMINI.equals(engine)) {
       JSONObject payload =
@@ -225,10 +230,10 @@ final class ContextCorrector {
                   new JSONObject().put("temperature", 0).put("responseMimeType", "application/json"));
       JSONObject result;
       try {
-        result = AiSearch.generate(HTTP, key, Continuous.PRIMARY, payload);
+        result = AiSearch.generate(guarded, key, Continuous.PRIMARY, payload);
       } catch (IOException e) {
         if (!Continuous.fallback(String.valueOf(e.getMessage()))) throw e;
-        result = AiSearch.generate(HTTP, key, Continuous.SECONDARY, payload);
+        result = AiSearch.generate(guarded, key, Continuous.SECONDARY, payload);
       }
       reply = AiSearch.extractGemini(result);
     } else {
@@ -247,7 +252,7 @@ final class ContextCorrector {
               .header("Authorization", "Bearer " + key)
               .post(RequestBody.create(Gemini.JSON, payload.toString()))
               .build();
-      try (Response r = HTTP.newCall(req).execute()) {
+      try (Response r = guarded.newCall(req).execute()) {
         String body = r.body() == null ? "" : r.body().string();
         if (!r.isSuccessful()) throw new IOException("HTTP " + r.code());
         reply =

@@ -232,4 +232,18 @@ final class AiSearch {
             : askOpenai(http, key, cfg, query, candidates);
     return parseReply(reply, candidates);
   }
+
+  static String matchingText(String text, String[] words) {
+    if (text == null) return "";
+    String lower = text.toLowerCase(java.util.Locale.ROOT);
+    for (String word : words) {
+      if (word.length() < 2) continue;
+      int at = lower.indexOf(word);
+      if (at >= 0) {
+        int start = Math.max(0, at - 80);
+        return ContactAliases.maskNumbers(text.substring(start, Math.min(start + 220, text.length())));
+      }
+    }
+    return "";
+  }
 }

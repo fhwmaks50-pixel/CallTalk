@@ -216,17 +216,20 @@ public final class Recorder extends Service {
   }
 
   static void stop(Context c) {
-    if (c == null) return;
+    if (c == null || (!recording && !starting)) return;
     try {
-      c.stopService(new Intent(c, Recorder.class));
-    } catch (Exception ignored) {
+      c.startService(new Intent(c, Recorder.class).setAction(ACTION_STOP));
+    } catch (Exception restricted) {
+      Recorder service = running.get();
+      if (service != null) service.handler.post(service::stopRecording);
     }
   }
 
+  private static volatile WeakReference<Recorder> running = new WeakReference<>(null);
   private AudioRecord audioRecord;
-  private File pcmFile;
+  private File recoveryEntry;
+  private boolean localOnly;
   private volatile File outFile;
-  private BufferedOutputStream pcmStream;
   private PowerManager.WakeLock wake;
   private volatile boolean stopRequested;
   // 이 서비스 인스턴스의 캡처 스레드가 지금 finalizeRecording(인코딩)을 돌리고 있는지.
@@ -252,6 +255,7 @@ public final class Recorder extends Service {
   @Override
   public void onCreate() {
     super.onCreate();
+    running = new WeakReference<>(this);
     createChannel();
   }
 
@@ -336,9 +340,9 @@ public final class Recorder extends Service {
     Notification.Builder b =
         new Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_stat_mic)
-            .setContentTitle(recording ? "녹음 중" : "녹음 준비 중")
+            .setContentTitle(finalizing ? "녹음 저장 중" : recording ? "녹음 중" : "녹음 준비 중")
             .setContentText(
-                recording ? clock(elapsed) + " · 탭하면 녹음 화면으로 돌아가요" : "마이크를 준비하고 있어요")
+                finalizing ? "파일 변환과 저장을 확인하고 있어요" : recording ? clock(elapsed) + " · 탭하면 녹음 화면으로 돌아가요" : "마이크를 준비하고 있어요")
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
@@ -397,7 +401,7 @@ public final class Recorder extends Service {
           restricted
               ? "녹음을 시작하지 못했어요 · 앱 화면에서 다시 시작해 주세요"
               : "녹음 알림을 띄우지 못해 시작하지 못했어요";
-      // 백그라운드에서 막힌 경우에만 앱 화면(autoRecord)으로 넘겨 녹음을 이어 가게 한다.
+      // 백그라운드 제한이 있으면 앱 전용 화면에서 이어서 시작한다.
       if (restricted) WidgetStartReceiver.openApp(this);
       RecorderWidgetProvider.refresh(this);
       notifyChanged();
@@ -425,10 +429,15 @@ public final class Recorder extends Service {
       stopSelf();
       return;
     }
-    File pcm = new File(getCacheDir(), "rec_pcm_" + now + ".pcm");
-    BufferedOutputStream stream = null;
+    File recovery = new File(getFilesDir(), "recording-recovery");
+    File pcm = new File(recovery, "rec_pcm_" + now + ".pcm");
+    recoveryEntry = new File(recovery, pcm.getName() + ".pending");
+    FileOutputStream stream = null;
     try {
-      stream = new BufferedOutputStream(new FileOutputStream(pcm), 64 * 1024);
+      if ((!recovery.isDirectory() && !recovery.mkdirs()) || !pcm.createNewFile()
+          || !LocalStore.saveFile(recoveryEntry, now + "\n" + SAMPLE_RATE + "\nmono-s16le\n" + pcm.getName()))
+        throw new IOException();
+      stream = new FileOutputStream(pcm);
     } catch (Exception e) {
       stream = null;
     }
@@ -449,16 +458,17 @@ public final class Recorder extends Service {
       return;
     }
     LiveTranscriber t = null;
+    localOnly = true;
     try {
-      chunkOn = LiveTranscriber.chunkEnabled(new Vault(this).p);
-      t = LiveTranscriber.start(new Vault(this), getCacheDir(), Recorder::notifyChanged);
+      Vault v = new Vault(this);
+      localOnly = NewCallPipeline.isLocalOnly(v);
+      chunkOn = !localOnly && LiveTranscriber.chunkEnabled(v.p);
+      if (!localOnly) t = LiveTranscriber.start(v, getCacheDir(), Recorder::notifyChanged);
     } catch (Exception ignored) {
     }
     audioRecord = ar;
-    pcmFile = pcm;
     outFile = out;
     currentPath = out == null ? "" : out.getAbsolutePath();
-    pcmStream = stream;
     live = t;
     stopRequested = false;
     totalSamples = 0;
@@ -482,7 +492,7 @@ public final class Recorder extends Service {
     }
     handler.postDelayed(ticker, 1000);
     final AudioRecord captureAr = ar;
-    final BufferedOutputStream captureOut = stream;
+    final FileOutputStream captureOut = stream;
     final LiveTranscriber captureLive = t;
     final File capturePcm = pcm;
     Thread th =
@@ -494,7 +504,7 @@ public final class Recorder extends Service {
   }
 
   private void captureLoop(
-      AudioRecord ar, BufferedOutputStream out, LiveTranscriber t, File pcm) {
+      AudioRecord ar, FileOutputStream out, LiveTranscriber t, File pcm) {
     short[] buf = new short[CHUNK_SAMPLES];
     byte[] bytes = new byte[CHUNK_SAMPLES * 2];
     try {
@@ -515,12 +525,11 @@ public final class Recorder extends Service {
           bytes[i * 2 + 1] = (byte) ((s >> 8) & 0xff);
         }
         int len = n * 2;
-        if (out != null) {
-          try {
-            out.write(bytes, 0, len);
-          } catch (Exception e) {
-            if (error == null || error.isEmpty()) error = "녹음 저장 중 오류가 났어요";
-          }
+        try {
+          out.write(bytes, 0, len);
+        } catch (IOException failure) {
+          error = "저장 공간 또는 기록 오류";
+          break;
         }
         totalSamples += n;
         updateLevel(buf, n);
@@ -545,17 +554,12 @@ public final class Recorder extends Service {
       } catch (Exception ignored) {
       }
       audioRecord = null;
-      if (out != null) {
-        try {
-          out.flush();
-        } catch (Exception ignored) {
-        }
-        try {
-          out.close();
-        } catch (Exception ignored) {
-        }
+      try (FileOutputStream closing = out) {
+        closing.flush();
+        closing.getFD().sync();
+      } catch (IOException failure) {
+        error = "원음 저장을 마치지 못했어요";
       }
-      pcmStream = null;
       finalizeRecording(pcm);
     }
   }
@@ -575,7 +579,8 @@ public final class Recorder extends Service {
     levelValue = (float) Math.max(0, Math.min(1, r));
   }
 
-  private void stopRecording() {
+  private synchronized void stopRecording() {
+    if (finalizing) return;
     if (!recording) {
       try {
         stopForeground(true);
@@ -584,12 +589,13 @@ public final class Recorder extends Service {
       stopSelf();
       return;
     }
-    recording = false;
-    finalizing = true;
     ownsFinalize = true;
+    finalizing = true;
+    recording = false;
     stopRequested = true;
     levelValue = 0f;
     handler.removeCallbacks(ticker);
+    try { notificationManager().notify(NOTIF_ID, buildNotification()); } catch (Exception ignored) {}
     // 주의: 여기서 wake lock 을 풀거나 포그라운드를 내리거나 stopSelf 를 부르지 않는다.
     // 캡처 스레드가 PCM→AAC 인코딩(finalizeRecording)을 끝낼 때까지(긴 녹음은 수십 초)
     // 프로세스가 잠들거나 죽지 않아야 한다. 정리는 finalizeRecording 끝에서 한 번만 한다.
@@ -598,119 +604,79 @@ public final class Recorder extends Service {
   }
 
   // 캡처 스레드에서 호출: PCM → AAC(.m4a) 인코딩·색인·초안 저장·전체 재전사 자동 시작.
-  private void finalizeRecording(File pcm) {
-    if (!finalizing) {
-      recording = false;
-      finalizing = true;
-      ownsFinalize = true;
-      levelValue = 0f;
-      handler.removeCallbacks(ticker);
-      releaseWake();
-      try {
-        stopForeground(true);
-      } catch (Exception ignored) {
-      }
-      try {
-        stopSelf();
-      } catch (Exception ignored) {
-      }
-      RecorderWidgetProvider.refresh(this);
-      notifyChanged();
-    }
-    File out = outFile;
-    outFile = null;
-    currentPath = "";
-    // 인코딩 도중 다른 시작 요청·상태 변경이 끼어들지 않도록 시작 시각과 전사기를 미리 붙잡아 둔다.
-    final long startedMs = startedAt;
-    final LiveTranscriber t = live;
-    long durationMs = totalSamples * 1000L / SAMPLE_RATE;
-    double overallRms =
-        totalSamples <= 0 ? 0 : Math.sqrt(sampleSqSum / totalSamples) / 32768.0;
-    boolean saved = false;
-    if (out != null) {
-      if (isTooShortOrSilent(durationMs, overallRms, samplePeak)) {
-        // 3초 미만·무음: 인코딩·색인·초안·자동 전사를 모두 건너뛰고 임시 파일만 지운다.
-        try {
-          out.delete();
-        } catch (Exception ignored) {
-        }
-        lastDiscardReason = DISCARD_REASON;
-      } else if (pcm == null || !pcm.isFile() || pcm.length() < 2) {
-        try {
-          out.delete();
-        } catch (Exception ignored) {
-        }
-        if (error == null || error.isEmpty()) error = "녹음을 저장하지 못했어요";
-      } else {
-        saved = encodePcmToM4a(pcm, out);
-        if (!saved) {
-          try {
-            out.delete();
-          } catch (Exception ignored) {
-          }
-          if (error == null || error.isEmpty()) error = "녹음을 저장하지 못했어요";
-        }
-      }
-    }
-    String id = "";
-    lastSavedId = "";
-    lastSavedAt = 0;
-    if (saved) {
-      try {
-        id = Recordings.add(this, out, startedMs, durationMs);
-        if (!id.isEmpty()) {
-          lastSavedId = id;
-          lastSavedAt = startedMs;
-        }
-      } catch (Exception ignored) {
-      }
-    }
-    if (t != null) {
-      try {
-        t.finish(1500);
-      } catch (Exception ignored) {
-      }
-    }
-    String draft = "";
-    if (saved && !id.isEmpty() && t != null) {
-      try {
-        draft = LiveTranscriber.buildDraft(t.lines());
-        if (!draft.isEmpty()) LocalStore.save(this, id, draft);
-      } catch (Exception ignored) {
-      }
-    }
-    if (pcm != null) {
-      try {
-        pcm.delete();
-      } catch (Exception ignored) {
-      }
-    }
-    finalizing = false;
-    ownsFinalize = false;
-    releaseWake();
+  static boolean verifiedLength(long samples, long bytes, long playedMs) {
+    return samples > 0 && bytes == samples * 2 && playedMs > 0
+        && Math.abs(playedMs - samples * 1000L / SAMPLE_RATE) <= 250;
+  }
+
+  private long playableDuration(File file) throws Exception {
+    MediaPlayer player = new MediaPlayer();
     try {
-      stopForeground(true);
-    } catch (Exception ignored) {
-    }
-    try {
-      stopSelf();
-    } catch (Exception ignored) {
-    }
-    RecorderWidgetProvider.refresh(this);
-    notifyChanged();
-    // 정지 후 원본 .m4a 전체를 기존 전체 전사 파이프라인으로 한 번 더 돌려 최종 전사본으로 교체한다.
-    if (saved && !id.isEmpty() && out != null) {
-      final String recId = id;
-      final File recOut = out;
-      final String draftRaw = draft;
-      try {
-        FullRetranscribe.start(this, recId, recOut, draftRaw);
-      } catch (Exception ignored) {
-      }
+      player.setDataSource(file.getAbsolutePath());
+      player.prepare();
+      return player.getDuration();
+    } finally {
+      player.release();
     }
   }
 
-  // 전체 PCM 파일을 스트리밍으로 AAC(64kbps, 16kHz mono) → MP4 컨테이너에 담는다.
+  private void finalizeRecording(File pcm) {
+    if (!finalizing) stopRecording();
+    File out = outFile;
+    final LiveTranscriber t = live;
+    long durationMs = totalSamples * 1000L / SAMPLE_RATE;
+    double rms = totalSamples <= 0 ? 0 : Math.sqrt(sampleSqSum / totalSamples) / 32768.0;
+    File staging = null;
+    boolean complete = false;
+    try {
+      if (t != null) {
+        try { t.finish(1500); } catch (Exception ignored) {}
+      }
+      if (!error.isEmpty() || !pcm.isFile() || pcm.length() != totalSamples * 2) {
+        error = "부분 저장 · 원음 " + clock(pcm.length() * 500L / SAMPLE_RATE) + " 복구 대기 중이에요";
+        return;
+      }
+      if (isTooShortOrSilent(durationMs, rms, samplePeak)) {
+        lastDiscardReason = DISCARD_REASON;
+        complete = true;
+        return;
+      }
+      if (out == null || out.exists()) throw new IOException();
+      staging = File.createTempFile(".recording-", ".tmp", out.getParentFile());
+      if (!encodePcmToM4a(pcm, staging)
+          || !verifiedLength(totalSamples, pcm.length(), playableDuration(staging))
+          || !Recordings.reserve(this, out)) throw new IOException();
+      java.nio.file.Files.move(staging.toPath(), out.toPath());
+      localOnly |= NewCallPipeline.isLocalOnly(new Vault(this));
+      String id = Recordings.add(this, out, startedAt, durationMs, false, localOnly);
+      if (id.isEmpty()) throw new IOException();
+      lastSavedId = id;
+      lastSavedAt = startedAt;
+      complete = true;
+      String draft = t == null ? "" : LiveTranscriber.buildDraft(t.lines());
+      if (!draft.isEmpty() && !LocalStore.saveIfUnchanged(this, id, "", draft)) draft = "";
+      if (!localOnly && !NewCallPipeline.isLocalOnly(new Vault(this)))
+        FullRetranscribe.start(this, id, out, draft);
+    } catch (Exception failure) {
+      if (!complete) error = "녹음 변환 또는 등록 실패 · 원음은 복구 대기 중이에요";
+    } finally {
+      if (staging != null) staging.delete();
+      if (complete && pcm.delete()) recoveryEntry.delete();
+      outFile = null;
+      currentPath = "";
+      live = null;
+      handler.post(() -> {
+        releaseWake();
+        try { stopForeground(true); } catch (Exception ignored) {}
+        stopSelf();
+        ownsFinalize = false;
+        finalizing = false;
+        RecorderWidgetProvider.refresh(this);
+        notifyChanged();
+      });
+    }
+  }
+
   private boolean encodePcmToM4a(File pcm, File out) {
     AacEncoder enc = new AacEncoder();
     try {
@@ -767,6 +733,10 @@ public final class Recorder extends Service {
       }
     }
 
+    private int awaitInput() {
+      return retryInput(() -> codec.dequeueInputBuffer(20000), () -> drain(false), () -> failed);
+    }
+
     boolean feed(byte[] pcm, int len) {
       if (failed || codec == null) return false;
       int offset = 0;
@@ -774,7 +744,7 @@ public final class Recorder extends Service {
       while (offset < len && guard++ < 200) {
         int inIdx;
         try {
-          inIdx = codec.dequeueInputBuffer(20000);
+          inIdx = awaitInput();
         } catch (Exception e) {
           failed = true;
           return false;
@@ -790,7 +760,8 @@ public final class Recorder extends Service {
             return false;
           }
           ib.clear();
-          int size = Math.min(ib.remaining(), len - offset);
+          int size = Math.min(ib.remaining(), len - offset) & ~1;
+          if (size == 0) return false;
           ib.put(pcm, offset, size);
           long ptsUs = samples * 1_000_000L / SAMPLE_RATE;
           codec.queueInputBuffer(inIdx, 0, size, ptsUs, 0);
@@ -871,7 +842,7 @@ public final class Recorder extends Service {
     boolean finishAndRelease() {
       if (codec == null) return false;
       try {
-        int inIdx = codec.dequeueInputBuffer(50000);
+        int inIdx = awaitInput();
         if (inIdx >= 0) {
           long ptsUs = samples * 1_000_000L / SAMPLE_RATE;
           codec.queueInputBuffer(inIdx, 0, 0, ptsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
@@ -942,15 +913,31 @@ public final class Recorder extends Service {
   @Override
   public void onDestroy() {
     try {
-      if (recording) stopRecording();
+      if (audioRecord != null && recording) stopRecording();
     } catch (Exception ignored) {
     }
-    handler.removeCallbacksAndMessages(null);
+    handler.removeCallbacks(ticker);
+    if (running.get() == this) running.clear();
     super.onDestroy();
   }
 
   @Override
   public IBinder onBind(Intent intent) {
     return null;
+  }
+
+  static int retryInput(java.util.function.IntSupplier input, Runnable drain,
+      java.util.function.BooleanSupplier failed) {
+    for (int attempt = 0; attempt < 50 && !failed.getAsBoolean(); attempt++) {
+      int index = input.getAsInt();
+      if (index >= 0) return index;
+      drain.run();
+    }
+    return -1;
+  }
+
+  static int recoveryCount(File dir) {
+    File[] pending = dir.listFiles((d, name) -> name.endsWith(".pcm") && new File(d, name).length() > 0);
+    return pending == null ? 0 : pending.length;
   }
 }

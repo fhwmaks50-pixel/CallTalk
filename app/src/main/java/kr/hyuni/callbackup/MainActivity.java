@@ -521,7 +521,7 @@ public final class MainActivity extends Activity {
     addSwitchRow(
         g,
         "공유된 백업 폴더에 백업",
-        "백업 폴더가 다른 사람과 공유돼 있으면 자동 백업을 멈춰요. 켜면 공유 폴더에도 올려요",
+        "백업 폴더나 월별 폴더가 공유돼 있으면 업로드를 멈춰요. 켜면 공유 폴더에도 올려요",
         "allowSharedBackup",
         false);
     rowDivider(g);

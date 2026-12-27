@@ -169,7 +169,8 @@ final class LocalStore {
     }
   }
 
-  static boolean save(Context c, String id, String raw) {
+  static synchronized boolean save(Context c, String id, String raw) {
+    if (deleted(c, id)) return false;
     return saveFile(fileFor(c, id), raw);
   }
 
@@ -213,8 +214,12 @@ final class LocalStore {
 
   // 최신 내용 확인과 저장을 한 잠금 안에서 처리한다. 그 사이 사용자가 고쳤으면 저장하지 않는다.
   static boolean saveIfUnchanged(Context c, String id, String expectedRaw, String nextRaw) {
-    File f = fileFor(c, id);
-    if (f == null) return false;
+    if (!isLocal(id)) return false;
+    return saveIfUnchanged(fileFor(c, id), tombstone(c.getFilesDir(), id), expectedRaw, nextRaw);
+  }
+
+  static synchronized boolean saveIfUnchanged(File f, File marker, String expectedRaw, String nextRaw) {
+    if (f == null || !Files.notExists(marker.toPath())) return false;
     Object lock = LOCKS.computeIfAbsent(f.getAbsolutePath(), k -> new Object());
     synchronized (lock) {
       String current = "";
@@ -273,7 +278,9 @@ final class LocalStore {
     java.util.Map<String, String> meta = loadMeta(c);
     boolean[] metaDirty = {false};
     // 앱 '녹음' 탭에서 따로 보여 주는 현장 녹음은 통화녹음 목록에 겹쳐 넣지 않는다.
-    Set<String> recordedPaths = Recordings.recordedPaths(c);
+    Set<String> recordedPaths;
+    try { recordedPaths = Recordings.recordedPaths(c); }
+    catch (IllegalStateException unavailable) { return out; }
     Set<String> recordedIds = Recordings.recordedIds(c);
     for (File f : files) {
       if (f == null || !f.isFile() || !isAudioName(f.getName())) continue;
@@ -285,7 +292,7 @@ final class LocalStore {
       }
       if (recordedPaths.contains(canon)) continue;
       String name = f.getName();
-      String id = resolveId(c, f, meta, metaDirty);
+      String id = freshId(c, f, resolveId(c, f, meta, metaDirty));
       matched.add(id.substring(PREFIX.length()).toLowerCase(Locale.ROOT));
       String text = read(c, id);
       String preview, summary, version = "";
@@ -324,7 +331,7 @@ final class LocalStore {
         String hex = n.substring(0, n.length() - 4).toLowerCase(Locale.ROOT);
         if (hex.isEmpty() || matched.contains(hex) || !hex.matches("[a-f0-9]+")) continue;
         String id = PREFIX + hex;
-        if (recordedIds.contains(id)) continue;
+        if (deleted(c, id) || recordedIds.contains(id)) continue;
         String text = read(c, id);
         if (text.trim().isEmpty()) continue;
         long modified = tf.lastModified();
@@ -356,6 +363,47 @@ final class LocalStore {
       return hex(MessageDigest.getInstance("SHA-256").digest(text.getBytes(StandardCharsets.UTF_8)));
     } catch (Exception e) {
       return "";
+    }
+  }
+
+  // 삭제와 결과 저장은 같은 잠금으로 직렬화한다. 재사용된 경로에는 새 id를 부여한다.
+  static File tombstone(File root, String id) {
+    return new File(new File(root, "deleted-recordings"), id.substring(PREFIX.length()).replaceAll("[^a-fA-F0-9]", ""));
+  }
+
+  static boolean deleted(Context c, String id) {
+    return isLocal(id) && !Files.notExists(tombstone(c.getFilesDir(), id).toPath());
+  }
+
+  static String freshId(Context c, File f, String id) {
+    for (int depth = 0; depth < 100; depth++) {
+      if (!deleted(c, id)) return id;
+      String next = versionedId(f, id + ":" + tombstone(c.getFilesDir(), id).lastModified());
+      if (next.equals(id)) throw new IllegalStateException();
+      id = next;
+    }
+    throw new IllegalStateException("recording identity");
+  }
+
+  static synchronized boolean deleteLocal(Context c, String id, String path) {
+    if (!isLocal(id)) return false;
+    File marker = tombstone(c.getFilesDir(), id);
+    if (!marker.exists() && !saveFile(marker, Long.toString(System.currentTimeMillis()))) return false;
+    try {
+      if (path != null && !path.isEmpty()) {
+        File audio = new File(path);
+        if (!audio.isAbsolute() || !Files.notExists(audio.toPath()) && !(audio.isFile() && audio.delete())) {
+          marker.delete();
+          return false;
+        }
+      }
+      ContextPending.removeCall(new File(c.getFilesDir(), ContextPending.FILE), id);
+      File txt = fileFor(c, id), brief = Briefing.fileFor(c, id);
+      if (txt != null) Files.deleteIfExists(txt.toPath());
+      if (brief != null) Files.deleteIfExists(brief.toPath());
+      return true;
+    } catch (Exception failure) {
+      return false;
     }
   }
 }

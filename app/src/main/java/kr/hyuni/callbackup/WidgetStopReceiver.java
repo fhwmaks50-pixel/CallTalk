@@ -6,7 +6,7 @@ import android.content.Intent;
 import android.os.Handler;
 import android.os.Looper;
 
-// 위젯·알림의 '중지' 버튼. 서비스를 멈추면 Recorder.onDestroy 가 녹음을 마무리(저장)한다.
+// 위젯·알림의 '중지' 버튼. 서비스가 녹음을 저장한 후 스스로 종료한다.
 public final class WidgetStopReceiver extends BroadcastReceiver {
   @Override
   public void onReceive(Context context, Intent intent) {

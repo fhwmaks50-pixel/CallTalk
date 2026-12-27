@@ -16,6 +16,8 @@ final class Transfer {
 
     boolean active();
 
+    default void beforeSend() throws Exception {}
+
     void progress(long bytes);
 
     String responseId(String json) throws Exception;
@@ -69,6 +71,8 @@ final class Transfer {
                 .header("Content-Range", "bytes " + range + "/" + size)
                 .put(RequestBody.create(null, data))
                 .build();
+        state.beforeSend();
+        if (!state.active()) throw new InterruptedIOException();
         try (Response r = http.newCall(req).execute()) {
           int code = r.code();
           if (code == 200 || code == 201) {

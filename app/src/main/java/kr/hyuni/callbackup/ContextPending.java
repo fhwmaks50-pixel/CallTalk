@@ -108,6 +108,7 @@ final class ContextPending {
     if (f == null || id == null || id.isEmpty() || changes == null || changes.isEmpty()) return false;
     synchronized (LOCK) {
       List<Item> items = load(f);
+      if (LocalStore.isLocal(id) && LocalStore.tombstone(f.getParentFile(), id).exists()) return false;
       for (ContextCorrect.Change c : changes) {
         boolean duplicate = false;
         for (Item old : items)

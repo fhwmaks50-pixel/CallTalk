@@ -197,6 +197,13 @@ final class Briefing {
   // 새 Data에 비어 있는 칸(예: 회의록을 만들 때의 기본 브리핑)은 기존 값을 유지해 덮어 날리지 않는다.
   static boolean save(Context c, String id, Data d) {
     if (c == null || id == null || id.isEmpty() || d == null) return false;
+    synchronized (LocalStore.class) {
+      if (LocalStore.deleted(c, id)) return false;
+      return merge(c, id, d);
+    }
+  }
+
+  private static boolean merge(Context c, String id, Data d) {
     Data old = loadRaw(c, id);
     if (old != null) d.fillMissingFrom(old);
     d.at = System.currentTimeMillis();

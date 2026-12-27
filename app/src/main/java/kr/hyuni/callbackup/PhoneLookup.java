@@ -15,7 +15,8 @@ import org.json.*;
 //    - 확인되지 않으면 "", 그러면 기존 대화 내용 기반 AI 이름 추천(2순위)으로 넘어간다.
 //    - API 호출은 사용자의 Gemini 키로만 하고, 로컬 전용 모드·엔진 꺼짐·키 없음은 아무것도 하지 않는다.
 final class PhoneLookup {
-  static final String PREF_ON = "phoneWebLookup";
+  static final String PREF_ON = "phoneWebLookupConsent";
+  static final String DISCLOSURE = "미저장 번호의 실제 전화번호를 Gemini와 Google 검색에 자동 전송해 상호명을 확인해요. 설정에서 언제든 끌 수 있어요.";
   static final String UNKNOWN = "UNKNOWN";
   static final OkHttpClient HTTP =
       new OkHttpClient.Builder()
@@ -148,13 +149,14 @@ final class PhoneLookup {
     String secret = AiKeys.get(v, EngineSettings.GEMINI);
     if (secret.isEmpty()) return "";
     try {
+      OkHttpClient guarded = AiGuard.client(HTTP, v, EngineSettings.GEMINI, secret, false, () -> enabled(v.p));
       JSONObject payload = searchPayload(phone);
       JSONObject result;
       try {
-        result = AiSearch.generate(HTTP, secret, Continuous.PRIMARY, payload);
+        result = AiSearch.generate(guarded, secret, Continuous.PRIMARY, payload);
       } catch (IOException e) {
         if (!Continuous.fallback(String.valueOf(e.getMessage()))) throw e;
-        result = AiSearch.generate(HTTP, secret, Continuous.SECONDARY, payload);
+        result = AiSearch.generate(guarded, secret, Continuous.SECONDARY, payload);
       }
       if (!grounded(result)) return "";
       return parseConfirmed(AiSearch.extractGemini(result));

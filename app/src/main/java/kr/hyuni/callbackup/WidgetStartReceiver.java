@@ -11,7 +11,7 @@ import android.os.Build;
 // - 앱 화면을 열지 않고 그 자리에서 바로 녹음을 시작한다(Recorder.start).
 // - 이미 녹음 중이면 토글: 그 자리에서 정지한다.
 // - 마이크 권한이 없거나, Android 14+ 백그라운드 마이크 FGS 제한 등으로 시작하지 못하면
-//   그때만 앱 화면(InboxActivity, autoRecord=true)을 열어 이어서 녹음을 시작하게 한다.
+//   그때만 위젯 전용 화면을 열어 이어서 녹음을 시작하게 한다.
 public final class WidgetStartReceiver extends BroadcastReceiver {
   static final String ACTION_WIDGET_START = "kr.hyuni.callbackup.action.WIDGET_START";
 
@@ -48,14 +48,13 @@ public final class WidgetStartReceiver extends BroadcastReceiver {
     }
   }
 
-  // 앱 화면(InboxActivity)을 autoRecord=true 로 연다. 권한 요청·fallback 공용.
+  // 비공개 위젯 화면을 연다. 권한 요청·fallback 공용.
   static void openApp(Context context) {
     if (context == null) return;
     try {
       Intent i =
-          new Intent(context, InboxActivity.class)
+          new Intent(context, WidgetRecordingActivity.class)
               .setAction(RecorderWidgetProvider.ACTION_AUTO_RECORD)
-              .putExtra("autoRecord", true)
               .addFlags(
                   Intent.FLAG_ACTIVITY_NEW_TASK
                       | Intent.FLAG_ACTIVITY_SINGLE_TOP

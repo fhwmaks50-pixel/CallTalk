@@ -84,7 +84,7 @@ final class FullRetranscribe {
   static void run(Context app, String id, File audio, String draftRaw) {
     try {
       Vault v = new Vault(app);
-      if (!v.online()) return;
+      if (LocalStore.deleted(app, id) || NewCallPipeline.isLocalOnly(v) || !v.online()) return;
       String engine = AiKeys.firstReady(v);
       if (engine.isEmpty() || !AiKeys.ready(v, engine) || EngineSettings.WHISPER.equals(engine)) return;
       String key = AiKeys.get(v, engine);
@@ -95,8 +95,10 @@ final class FullRetranscribe {
       // 안전 가드: 실제 재생 길이가 3초 미만이면 자동 전사를 하지 않는다.
       long durationMs = Recordings.durationOf(audio);
       if (skipAutoForDuration(true, durationMs)) return;
-      String text = RoomActivity.transcribeFull(app, engine, key, openaiModel, "", audio, Drive.HTTP, true);
-      if (text == null || text.trim().isEmpty()) return;
+      if (!AiGuard.current(v, engine, key, false) || LocalStore.deleted(app, id)) return;
+      String text = RoomActivity.transcribeFull(app, engine, key, openaiModel, "", audio,
+          AiGuard.client(Drive.HTTP, v, engine, key, false, () -> !LocalStore.deleted(app, id)), true);
+      if (!AiGuard.current(v, engine, key, false) || text == null || text.trim().isEmpty()) return;
       // 타임스탬프 환각 필터: 실제 길이(+여유)보다 뒤 시각으로 찍힌 가짜 줄은 지운다.
       // 모든 줄이 지워지면 빈 결과로 보아 저장하지 않는다(환각 드라마 방지).
       if (durationMs > 0) {
@@ -133,7 +135,8 @@ final class FullRetranscribe {
       if (key.isEmpty()) return raw;
       String hint = VocabDict.hint(v.p.getString(VocabDict.PREF, ""), "");
       String system = ContextCorrect.systemPrompt(PromptStore.get(app), hint);
-      List<ContextCorrect.Change> changes = ContextCorrector.ask(engine, key, system, raw);
+      if (!ContextCorrector.enabled(v.p) || LocalStore.deleted(app, id)) return raw;
+      List<ContextCorrect.Change> changes = ContextCorrector.ask(v, engine, key, system, raw);
       ContextCorrect.Result res = ContextCorrect.apply(raw, changes);
       // 응답을 기다리는 동안 사용자가 방에서 고쳤으면 자동 적용하지 않는다.
       String latest = LocalStore.read(app, id);
@@ -197,7 +200,8 @@ final class FullRetranscribe {
       String transcript = Briefing.transcriptForAi(raw);
       if (transcript == null || transcript.trim().isEmpty()) return raw;
       String fp = Briefing.fingerprint(raw);
-      String reply = SummaryBackfill.ask(engine, key, system, transcript);
+      if (LocalStore.deleted(app, id)) return raw;
+      String reply = SummaryBackfill.ask(v, engine, key, system, transcript);
       Briefing.Data data = Briefing.parse(reply);
       if (data == null || data.empty()) return raw;
       data.fp = fp;

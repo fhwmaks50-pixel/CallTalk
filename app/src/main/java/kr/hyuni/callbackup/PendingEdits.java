@@ -17,6 +17,8 @@ final class PendingEdits {
     long updatedAt;
     int attempts;
     boolean conflict;
+    // Last request recorded before network I/O. text always holds the latest user intent.
+    String sending = "";
 
     Item() {}
 
@@ -34,7 +36,8 @@ final class PendingEdits {
           .put("text", text)
           .put("updatedAt", updatedAt)
           .put("attempts", attempts)
-          .put("conflict", conflict);
+          .put("conflict", conflict)
+          .put("sending", sending);
     }
 
     static Item from(JSONObject o) {
@@ -44,6 +47,7 @@ final class PendingEdits {
               o.optString("base", ""),
               o.optString("text", ""),
               o.optLong("updatedAt", 0));
+      it.sending = o.optString("sending", "");
       it.attempts = o.optInt("attempts", 0);
       it.conflict = o.optBoolean("conflict", false);
       return it;
@@ -62,39 +66,83 @@ final class PendingEdits {
   }
 
   static List<Item> decode(String body) {
-    List<Item> items = new ArrayList<>();
-    if (body == null || body.isEmpty()) return items;
     try {
-      JSONObject root = new JSONObject(body);
-      if (root.optInt("version", 0) != VERSION) return items;
-      JSONArray array = root.optJSONArray("items");
-      if (array == null) return items;
-      for (int i = 0; i < array.length(); i++) {
-        JSONObject o = array.optJSONObject(i);
-        if (o == null) continue;
-        Item item = Item.from(o);
-        if (item.id.isEmpty() || item.text.isEmpty()) continue;
-        items.add(item);
-      }
-    } catch (Exception e) {
-      items.clear();
+      return parse(body);
+    } catch (Exception invalid) {
+      return new ArrayList<>();
+    }
+  }
+
+  private static List<Item> parse(String body) throws Exception {
+    JSONTokener tokens = new JSONTokener(body);
+    JSONObject root = new JSONObject(tokens);
+    if (tokens.nextClean() != 0) throw new IOException("queue trailing data");
+    if (root.getInt("version") != VERSION) throw new IOException("queue version");
+    JSONArray array = root.getJSONArray("items");
+    List<Item> items = new ArrayList<>();
+    Set<String> ids = new HashSet<>();
+    for (int i = 0; i < array.length(); i++) {
+      JSONObject o = array.getJSONObject(i);
+      if (!(o.get("id") instanceof String) || !(o.get("base") instanceof String)
+          || !(o.get("text") instanceof String) || (o.has("sending") && !(o.get("sending") instanceof String)))
+        throw new IOException("queue fields");
+      Item item = Item.from(o);
+      if (item.id.trim().isEmpty() || !ids.add(item.id))
+        throw new IOException("queue entry");
+      items.add(item);
     }
     return items;
   }
 
-  static List<Item> load(File file) {
-    if (file == null || !file.isFile()) return new ArrayList<>();
+  // Only a confirmed missing file is an empty queue. Never repair by overwriting.
+  static List<Item> checked(File file) throws IOException {
+    if (file == null) throw new IOException("queue path");
+    if (Files.notExists(file.toPath())) return new ArrayList<>();
     try {
-      String body = new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
-      return decode(body);
-    } catch (Exception e) {
+      return parse(StandardCharsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(Files.readAllBytes(file.toPath()))).toString());
+    } catch (Exception error) {
+      try {
+        File recovery = new File(file.getParentFile(), file.getName() + ".recovery");
+        if (file.isFile() && !recovery.exists()) Files.copy(file.toPath(), recovery.toPath());
+      } catch (Exception ignored) {
+        // The original remains untouched even when storage is full.
+      }
+      throw new IOException("queue unreadable", error);
+    }
+  }
+
+  // Read-only views can still show the remote transcript. All writes require checked().
+  static List<Item> load(File file) {
+    try {
+      return checked(file);
+    } catch (IOException error) {
       return new ArrayList<>();
     }
+  }
+
+  static boolean reconcile(List<Item> items, String id, String remote) throws IOException {
+    Item local = find(items, id);
+    if (local == null) return false;
+    if (remote.equals(local.text)) {
+      items.remove(local);
+      return false;
+    }
+    if (!remote.equals(local.base) && (local.sending.isEmpty() || !remote.equals(local.sending)))
+      throw new IOException("conflict");
+    local.base = remote;
+    local.sending = "";
+    local.conflict = false;
+    return true;
   }
 
   // Writes a temp sibling and moves it over the target so a crash never leaves a half file.
   static boolean save(File file, List<Item> items) {
     if (file == null || items == null) return false;
+    try {
+      checked(file);
+    } catch (IOException error) {
+      return false;
+    }
     String body = encode(items);
     if (body.isEmpty()) return false;
     File dir = file.getParentFile();
@@ -136,12 +184,13 @@ final class PendingEdits {
         Item copy = new Item(item.id, item.base, item.text, item.updatedAt);
         copy.attempts = item.attempts;
         copy.conflict = item.conflict;
+        copy.sending = item.sending;
         out.add(copy);
       }
     if (id == null || id.isEmpty() || text == null) return out;
     String safeBase = base == null ? "" : base;
     Item old = find(out, id);
-    if (text.equals(old != null ? old.base : safeBase)) {
+    if ((old == null || old.sending.isEmpty()) && text.equals(old != null ? old.base : safeBase)) {
       if (old != null) out.remove(old);
       return out;
     }
@@ -165,6 +214,7 @@ final class PendingEdits {
       Item copy = new Item(item.id, item.base, item.text, item.updatedAt);
       copy.attempts = item.attempts;
       copy.conflict = item.conflict;
+      copy.sending = item.sending;
       if (id != null && id.equals(copy.id) && uploaded != null && !uploaded.equals(copy.text)) {
         copy.base = uploaded;
         copy.conflict = false;

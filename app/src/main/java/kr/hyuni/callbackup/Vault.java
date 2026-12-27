@@ -156,7 +156,12 @@ final class Vault {
       if (excluded.contains(d.getPath())) return false;
       if (roots.contains(d.getPath())) found = true;
     }
-    return found && !RecordingTree.blocked(f.getParentFile());
+    if (!found || RecordingTree.blocked(f.getParentFile())) return false;
+    try {
+      return !Recordings.recordedPaths(c).contains(f.getCanonicalPath());
+    } catch (Exception unavailable) {
+      return false;
+    }
   }
 
   List<File> files() {
@@ -180,7 +185,9 @@ final class Vault {
     // 현장 녹음·불러온 녹음(recordings.json 색인)은 통화녹음 백업·자동 전사에 섮이지 않게 제외한다.
     try {
       out = Recordings.withoutRecorded(out, Recordings.recordedPaths(c));
-    } catch (Exception ignored) {
+    } catch (Exception unavailable) {
+      scanErrors = tree.errors + 1;
+      return new ArrayList<>();
     }
     scanErrors = tree.errors;
     return out;

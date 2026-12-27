@@ -127,21 +127,9 @@ final class CallDelete {
 
   static boolean deleteLocal(
       Context c, String owner, String txtId, String audioId, String fallbackVersion) {
-    boolean any = false;
-    try {
-      File tf = LocalStore.fileFor(c, txtId);
-      if (tf != null && tf.isFile() && tf.delete()) any = true;
-    } catch (Exception ignored) {
-    }
-    try {
-      if (audioId != null && audioId.startsWith("/")) {
-        File af = new File(audioId);
-        if (af.isFile() && af.delete()) any = true;
-      }
-    } catch (Exception ignored) {
-    }
-    if (cleanupCaches(c, owner, txtId, fallbackVersion)) any = true;
-    return any;
+    if (!LocalStore.deleteLocal(c, txtId, audioId)) return false;
+    cleanupCaches(c, owner, txtId, fallbackVersion);
+    return true;
   }
 
   // 목록 캐시·대기 편집·맥락 제안·브리핑에서 그 통화를 지운다(파일이 실제로 지워지면 true).
@@ -197,5 +185,11 @@ final class CallDelete {
       if (local != null) Backup.suppressReupload(c, owner, local);
     } catch (Exception ignored) {
     }
+  }
+
+  static String notice(boolean phone, boolean cloud) {
+    String local = "휴대폰 통화의 원본 녹음과 기기 대화 정리는 영구 삭제돼요. 휴지통에서 복구할 수 없어요. 별도 Drive 사본은 남아요.";
+    String drive = "Drive 통화의 오디오와 대화 정리는 Drive 휴지통으로 이동하며 휴지통을 비우기 전까지 복원할 수 있어요. 휴대폰 원본이 있으면 남아요.";
+    return phone ? (cloud ? local + "\n\n" + drive : local) : drive;
   }
 }
