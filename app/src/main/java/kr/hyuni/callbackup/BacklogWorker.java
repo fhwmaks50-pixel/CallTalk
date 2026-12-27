@@ -97,20 +97,11 @@ public final class BacklogWorker extends Worker {
         if (!shareAllowed(d, month.getString("id"))) continue;
         if (done >= budget || !stillActive()) break;
         String parent = month.getString("id");
-        Set<String> txtStems = new HashSet<>(), txtAudioIds = new HashSet<>();
+        List<JSONObject> monthRows = d.list(parent, "");
+        DriveTranscripts transcripts = new DriveTranscripts(monthRows);
         List<JSONObject> audios = new ArrayList<>();
-        for (JSONObject o : d.list(parent, "")) {
-          String n = o.optString("name", "");
-          if (Drive.DIR.equals(o.optString("mimeType", ""))) continue;
-          if (n.toLowerCase(Locale.ROOT).endsWith(".txt")) {
-            txtStems.add(Transcript.stem(n));
-            JSONObject props = o.optJSONObject("appProperties");
-            if (props != null && !props.optString("audioId", "").isEmpty())
-              txtAudioIds.add(props.optString("audioId"));
-          } else if (LocalStore.isAudioName(n)) {
-            audios.add(o);
-          }
-        }
+        for (JSONObject o : monthRows)
+          if (LocalStore.isAudioName(o.optString("name"))) audios.add(o);
         long now = System.currentTimeMillis();
         List<BacklogPolicy.Audio> fresh = new ArrayList<>();
         for (JSONObject o : audios) {
@@ -118,7 +109,7 @@ public final class BacklogWorker extends Worker {
           if (id.isEmpty() || name.isEmpty() || o.optLong("size", 0) <= 0) continue;
           if (Recordings.isRecordedEntry(name, recordedNames)) continue;
           if (Backlog.skipped(v.p, id, now)) continue;
-          if (BacklogPolicy.hasTranscript(name, id, txtStems, txtAudioIds)) continue;
+          if (transcripts.match(name, id) != null) continue;
           long when = recorded(o);
           // 방금 들어온 새 녹음은 실시간 자동 정리와 겹치지 않게 잠시 남겨 둔다.
           if (!BacklogPolicy.oldEnough(when, now)) continue;
@@ -127,7 +118,11 @@ public final class BacklogWorker extends Worker {
         for (BacklogPolicy.Audio a : BacklogPolicy.newestFirst(fresh)) {
           if (done >= budget || !stillActive()) break;
           if (BacklogPolicy.remaining(Backlog.todayCount(v.p, today), cap) <= 0) break;
-          String outcome = processOne(d, a, usable, today);
+          if (!DriveTranscripts.claim(d.owner, a.id)) continue;
+          String outcome;
+          try { outcome = processOne(d, a, usable, today); }
+          finally { DriveTranscripts.release(d.owner, a.id); }
+          if ("retry".equals(outcome)) return Result.retry();
           if ("stop".equals(outcome)) return Result.success();
           if ("done".equals(outcome)) {
             done++;
@@ -173,14 +168,7 @@ public final class BacklogWorker extends Worker {
   // 같은 이름(.txt) 또는 같은 audioId의 정리본이 이 폴더에 이미 있는지. 하나라도 있으면 만들지 않는다.
   boolean transcriptExists(Drive d, String parent, String audioName, String audioId)
       throws Exception {
-    String stem = Transcript.stem(audioName);
-    String txtName = audioName + ".txt";
-    for (JSONObject r : d.list(parent, "name=" + Drive.quote(txtName))) {
-      String n = r.optString("name", "");
-      if (n.toLowerCase(Locale.ROOT).endsWith(".txt") && Transcript.stem(n).equals(stem))
-        return true;
-    }
-    return false;
+    return new DriveTranscripts(d.list(parent, "")).match(audioName, audioId) != null;
   }
 
   // 항목 하나 처리. "done"(새 정리본 저장) / "skip"(건너뜀) / "stop"(429·401 즉시 중단).
@@ -256,6 +244,8 @@ public final class BacklogWorker extends Worker {
       v.log("기존 미정리 대화 정리 · " + a.name);
       return "done";
     } catch (Exception e) {
+      if (!stillActive() || Thread.currentThread().isInterrupted()) return "stop";
+      if (temporaryFailure(e)) return "retry";
       Backlog.markSkip(v, a.id, System.currentTimeMillis() + DAY);
       v.log("기존 미정리 정리 건너뜀 · " + a.name + " · " + SpeechEngines.explain(e));
       return "skip";
@@ -365,5 +355,12 @@ public final class BacklogWorker extends Worker {
         return false;
       }
     }
+  }
+
+  static boolean temporaryFailure(Exception e) {
+    String msg = String.valueOf(e.getMessage());
+    return Continuous.transientError(e) || FastLoadPolicy.authError(msg)
+        || "canceled".equalsIgnoreCase(msg) || "cancelled".equalsIgnoreCase(msg)
+        || "AI disabled".equals(msg) || e instanceof InterruptedException;
   }
 }

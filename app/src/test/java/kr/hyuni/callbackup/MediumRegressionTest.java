@@ -300,4 +300,48 @@ public class MediumRegressionTest {
     assertTrue(new File(dir, "rec_pcm_1.pcm.pending").isFile());
     assertEquals(1, Recorder.collectRecovery(cache, dir));
   }
+
+  @Test public void m06ExplicitRetry() throws Exception {
+    assertTrue(Backup.skipForRequest(true, false));
+    assertFalse(Backup.skipForRequest(true, true));
+    assertFalse(FullRetranscribe.skipAutoForDuration(false, 1800));
+  }
+
+  @Test public void m07ActivationDate() throws Exception {
+    assertEquals(0, AiKeys.activationTime(true, false, 100, 200));
+    assertEquals(0, AiKeys.activationTime(false, true, 100, 200));
+    assertEquals(200, AiKeys.activationTime(true, true, 0, 200));
+    assertEquals(100, AiKeys.activationTime(true, true, 100, 200));
+  }
+
+  @Test public void m08MatchById() throws Exception {
+    JSONObject a = new JSONObject().put("id", "a").put("name", "unit.m4a").put("size", 1);
+    JSONObject b = new JSONObject(a.toString()).put("id", "b");
+    JSONObject t = new JSONObject().put("id", "t").put("name", "unit.m4a.txt").put("size", 1);
+    assertSame(t, new DriveTranscripts(Arrays.asList(a,t)).match("unit.m4a","a"));
+    assertNull(new DriveTranscripts(Arrays.asList(a,b,t)).match("unit.m4a","a"));
+    t.put("appProperties", new JSONObject().put("audioId","b"));
+    DriveTranscripts index = new DriveTranscripts(Arrays.asList(a,b,t));
+    assertNull(index.match("unit.m4a","a"));
+    assertSame(t, index.match("unit.m4a","b"));
+    t.put("size", 0);
+    assertNull(new DriveTranscripts(Arrays.asList(b,t)).match("unit.m4a","b"));
+  }
+
+  @Test public void m09SingleCharge() throws Exception {
+    assertTrue(DriveTranscripts.claim("a","x"));
+    try {
+      assertFalse(DriveTranscripts.claim("a","x"));
+      assertTrue(DriveTranscripts.claim("b","x"));
+    } finally {
+      DriveTranscripts.release("a","x");
+      DriveTranscripts.release("b","x");
+    }
+  }
+
+  @Test public void m10NoPenaltyOnStop() throws Exception {
+    assertTrue(BacklogWorker.temporaryFailure(new IOException("Canceled")));
+    assertTrue(BacklogWorker.temporaryFailure(new java.net.SocketTimeoutException()));
+    assertFalse(BacklogWorker.temporaryFailure(new IOException("invalid format")));
+  }
 }

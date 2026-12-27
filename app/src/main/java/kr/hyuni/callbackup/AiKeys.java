@@ -31,8 +31,10 @@ final class AiKeys {
     try {
       String value = key == null ? "" : key.trim();
       if (value.isEmpty()) return false;
+      boolean previouslyUsable = has(v, engine) && on(v.p, engine);
       if (!v.secure().edit().putString(EngineSettings.keyName(engine), value).commit()) return false;
       invalidate(v, engine);
+      if (!previouslyUsable) v.p.edit().remove("aiOnAt_" + engine).apply();
       syncLegacy(v, engine);
       Backlog.clearAuthStop(v);
       SummaryBackfill.clearAuthStop(v);
@@ -48,7 +50,7 @@ final class AiKeys {
       if (!v.secure().edit().remove(EngineSettings.keyName(engine)).commit()) return false;
       invalidate(v, engine);
       SharedPreferences p = v.p;
-      p.edit().putBoolean(EngineSettings.prefOn(engine), false).apply();
+      p.edit().putBoolean(EngineSettings.prefOn(engine), false).remove("aiOnAt_" + engine).apply();
       String legacy = EngineSettings.legacyPref(engine);
       if (legacy != null) p.edit().remove(legacy).apply();
       return true;
@@ -70,11 +72,9 @@ final class AiKeys {
   static void setOn(Vault v, String engine, boolean on) {
     SharedPreferences.Editor e = v.p.edit().putBoolean(EngineSettings.prefOn(engine), on);
     String atKey = "aiOnAt_" + engine;
-    if (on) {
-      if (v.p.getLong(atKey, 0) <= 0) e.putLong(atKey, System.currentTimeMillis());
-    } else {
-      e.remove(atKey);
-    }
+    long at = activationTime(on, has(v, engine), v.p.getLong(atKey, 0), System.currentTimeMillis());
+    if (at > 0) e.putLong(atKey, at);
+    else e.remove(atKey);
     e.apply();
     if (!on) invalidate(v, engine);
     syncLegacy(v, engine);
@@ -88,7 +88,12 @@ final class AiKeys {
   // When this engine was switched on with a key (ms), 0 when not ready. Used to only auto-transcribe
   // calls recorded after the user enabled the engine.
   static long enabledSince(Vault v, String engine) {
-    if (v == null || engine == null) return 0;
+    if (v == null || engine == null || !on(v.p, engine)) return 0;
+    try {
+      if (v.secure().getString(EngineSettings.keyName(engine), "").trim().isEmpty()) return 0;
+    } catch (Exception temporarilyLocked) {
+      // 키 저장소가 잠긴 경우 기존에 정상 접수한 녹음의 보류를 유지한다.
+    }
     long at = v.p.getLong("aiOnAt_" + engine, 0);
     if (at > 0) return at;
     long legacy = v.p.getLong(EngineSettings.legacyPref(engine) == null ? "" : EngineSettings.legacyPref(engine), 0);
@@ -174,5 +179,9 @@ final class AiKeys {
     String name = "revision_" + engine;
     v.p.edit().putLong(name, v.p.getLong(name, 0) + 1).apply();
     AiGuard.invalidate(engine);
+  }
+
+  static long activationTime(boolean enabled, boolean hasKey, long previous, long now) {
+    return enabled && hasKey ? (previous > 0 ? previous : now) : 0;
   }
 }

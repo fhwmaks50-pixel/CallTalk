@@ -641,7 +641,7 @@ public final class Backup extends Worker {
     boolean autoReady = auto != null && !auto.isEmpty() && !EngineSettings.WHISPER.equals(auto);
     long autoSince = autoReady ? AiKeys.enabledSince(v, auto) : 0;
     // 3초 미만·환각 의심으로 건너뛴 파일은 24시간 뒤 재확인에서도 자동 전사(유료 호출)를 다시 하지 않는다.
-    boolean skipAuto = v.ledger(k).getBoolean("skipAuto" + k, false);
+    boolean skipAuto = skipForRequest(v.ledger(k).getBoolean("skipAuto" + k, false), manual);
     boolean aiStopped = !aiStop(p, Vault.today()).isEmpty();
     boolean pending = v.ledger(k).getBoolean("hold" + k, false)
         || v.ledger(k).contains("autoPending" + k) || v.ledger(k).contains("gemPending" + k);
@@ -755,7 +755,10 @@ public final class Backup extends Worker {
       if (!canRunRequested(autoReady, manual, aiStopped)) return;
       if (!same(f, size, time)) throw new IOException("changed");
       try {
-        autoTranscribe(f, parent, id, props, hash, k, auto);
+        if (!DriveTranscripts.claim(drive.owner, id)) return;
+        try {
+          autoTranscribe(f, parent, id, props, hash, k, auto, manual);
+        } finally { DriveTranscripts.release(drive.owner, id); }
       } catch (Exception e) {
         v.log(EngineSettings.name(auto) + " 대화 정리 보류 · " + Vault.error(e));
         throw e;
@@ -906,11 +909,11 @@ public final class Backup extends Worker {
   // v1.2.0: 1순위가 용량 초과(HTTP 413 등)·전사 실패(incomplete 등)로 막히면 켜져 있고 키가 있는
   // 다음 순위 엔진으로 자동 전환한다. 모든 엔진이 실패했을 때만 마지막 오류를 올린다.
   void autoTranscribe(
-      File f, String parent, String id, JSONObject props, String hash, String k, String engine)
+      File f, String parent, String id, JSONObject props, String hash, String k, String engine, boolean explicit)
       throws Exception {
     // 안전 가드: 실제 재생 길이가 3초 미만이면 AI 호출 없이 자동 전사만 건너뛴다(백업은 유지).
     long durationMs = Recordings.durationOf(f);
-    if (FullRetranscribe.tooShortForAutoTranscribe(durationMs)) {
+    if (FullRetranscribe.skipAutoForDuration(!explicit, durationMs)) {
       skipAutoForever(
           k, "3초 미만 건너뜀", EngineSettings.name(engine) + " 대화 정리 건너뜀 · 3초 미만");
       return;
@@ -925,8 +928,8 @@ public final class Backup extends Worker {
       if (current == null || current.isEmpty() || !AiKeys.ready(v, current)) continue;
       PendingTranscribe.mark(v, k, f.getName());
       try {
-        if (EngineSettings.GEMINI.equals(current)) gemini(f, parent, id, hash, k);
-        else transcribeEngine(f, parent, id, props, hash, k, current);
+        if (EngineSettings.GEMINI.equals(current)) gemini(f, parent, id, hash, k, explicit);
+        else transcribeEngine(f, parent, id, props, hash, k, current, explicit);
         return;
       } catch (Exception e) {
         last = e;
@@ -973,16 +976,17 @@ public final class Backup extends Worker {
 
   // Groq / Deepgram / OpenAI auto transcription: same verified .txt upload shape as Gemini.
   void transcribeEngine(
-      File f, String parent, String id, JSONObject props, String hash, String k, String engine)
+      File f, String parent, String id, JSONObject props, String hash, String k, String engine, boolean explicit)
       throws Exception {
     SharedPreferences ledger = v.ledger(k), secrets = v.secure();
     if (!ledger.edit().putBoolean("hold" + k, true).putString("autoPending" + k, id).commit())
       throw new IOException();
     String name = f.getName() + ".txt", cache = "draft" + k;
-    for (JSONObject r : drive.list(parent, "name=" + Drive.quote(name))) {
-      JSONObject a = r.optJSONObject("appProperties");
-      if (a != null && id.equals(a.optString("audioId")) && r.optLong("size") > 0) {
-        if (partialResult(k, r.getString("id"), drive.read(r.getString("id")))) return;
+    JSONObject existing = new DriveTranscripts(drive.list(parent, "")).match(f.getName(), id);
+    if (existing != null) {
+      String content = drive.read(existing.getString("id"));
+      if (!content.trim().isEmpty()) {
+        if (partialResult(k, existing.getString("id"), content)) return;
         finishEngine(ledger, secrets, k, engine);
         return;
       }
@@ -1008,7 +1012,7 @@ public final class Backup extends Worker {
         }
         // 디코딩(또는 복사)한 실제 오디오에서 길이를 다시 재고, 3초 미만이면 AI 호출 전에 건너뛴다.
         durationMs = Recordings.durationOf(audio);
-        if (FullRetranscribe.tooShortForAutoTranscribe(durationMs)) {
+        if (FullRetranscribe.skipAutoForDuration(!explicit, durationMs)) {
           skipAutoForever(
               k, "3초 미만 건너뜀", EngineSettings.name(engine) + " 대화 정리 건너뜀 · 3초 미만");
           return;
@@ -1111,15 +1115,16 @@ public final class Backup extends Worker {
     v.log(EngineSettings.name(engine) + " 대화 정리 저장 완료");
   }
 
-  void gemini(File f, String parent, String id, String hash, String k) throws Exception {
+  void gemini(File f, String parent, String id, String hash, String k, boolean explicit) throws Exception {
     SharedPreferences ledger = v.ledger(k), secrets = v.secure();
     if (!ledger.edit().putBoolean("hold" + k, true).putString("gemPending" + k, id).commit())
       throw new IOException();
     String name = f.getName() + ".txt", cache = "draft" + k;
-    for (JSONObject r : drive.list(parent, "name=" + Drive.quote(name))) {
-      JSONObject a = r.optJSONObject("appProperties");
-      if (a != null && id.equals(a.optString("audioId")) && r.optLong("size") > 0) {
-        if (partialResult(k, r.getString("id"), drive.read(r.getString("id")))) return;
+    JSONObject existing = new DriveTranscripts(drive.list(parent, "")).match(f.getName(), id);
+    if (existing != null) {
+      String content = drive.read(existing.getString("id"));
+      if (!content.trim().isEmpty()) {
+        if (partialResult(k, existing.getString("id"), content)) return;
         finishGemini(ledger, secrets, k);
         return;
       }
@@ -1146,7 +1151,7 @@ public final class Backup extends Worker {
         }
         // 디코딩(또는 복사)한 실제 오디오에서 길이를 다시 재고, 3초 미만이면 AI 호출 전에 건너뛴다.
         durationMs = Recordings.durationOf(audio);
-        if (FullRetranscribe.tooShortForAutoTranscribe(durationMs)) {
+        if (FullRetranscribe.skipAutoForDuration(!explicit, durationMs)) {
           skipAutoForever(k, "3초 미만 건너뜀", "Gemini 대화 정리 건너뜀 · 3초 미만");
           return;
         }
@@ -1380,4 +1385,7 @@ public final class Backup extends Worker {
     v.log("부분 전사만 저장됨 · 원음 보존, 다시 정리 필요");
     return true;
   }
+
+  // 명시적으로 비용을 확인한 한 건에만 자동 건너뛰기를 우회한다.
+  static boolean skipForRequest(boolean skipped, boolean explicit) { return skipped && !explicit; }
 }
