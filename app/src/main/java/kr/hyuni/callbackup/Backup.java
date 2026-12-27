@@ -248,7 +248,8 @@ public final class Backup extends Worker {
       }
       v.ledger(k)
           .edit()
-          .remove("hold" + k)
+          .remove("acceptedAt" + k)
+            .remove("hold" + k)
           .remove("gemPending" + k)
           .remove("autoPending" + k)
           .remove("txtId" + k)
@@ -347,6 +348,7 @@ public final class Backup extends Worker {
         String k = key(f);
         // 사용자가 삭제한 통화(폰 원본이 남아 있어도)는 다시 올리지 않는다.
         if (suppressed(v, k)) continue;
+        if (manual == null && v.ledger(k).getBoolean("attemptLimit" + k, false)) continue;
         // 사용자가 전사를 끈 경우에만 기존 보류를 해제한다. 키 읽기 실패는 일시 중단이다.
         if (v.ledger(k).getBoolean("hold" + k, false) && !transcriptionConfigured()) {
           releaseHold(k, "엔진 꺼짐");
@@ -410,7 +412,7 @@ public final class Backup extends Worker {
           // v1.2.2: AI 한도(429)·인증 오류(401/403)는 인라인 재시도하지 않는다.
           // 실제로 AI 중단이 기록된 경우(autoTranscribe 안 noteAiStopIfAny)에만 해당해,
           // Drive API 의 HTTP 403/429 는 예전처럼 인라인 재시도를 거친다.
-          String quota = aiStopKind(e);
+          String quota = providerStop(e);
           boolean aiQuota = !quota.isEmpty() && !aiStop(p, Vault.today()).isEmpty();
           if (aiQuota) {
             // 인라인 재시도 생략
@@ -446,7 +448,7 @@ public final class Backup extends Worker {
                 }
                 if (Continuous.authRequired(again)) return stopForAuth(f, again);
                 failure = again;
-                String quotaAgain = aiStopKind(again);
+                String quotaAgain = providerStop(again);
                 if (!quotaAgain.isEmpty() && !aiStop(p, Vault.today()).isEmpty()) break;
                 if (!Continuous.transientError(again)) break;
               }
@@ -458,7 +460,7 @@ public final class Backup extends Worker {
           if (failures == 0) p.edit().remove("lastError").remove("reconnecting").apply();
         } else {
           failures++;
-          String quota = aiStopKind(failure);
+          String quota = providerStop(failure);
           boolean aiQuota = !quota.isEmpty() && !aiStop(p, Vault.today()).isEmpty();
           if (aiQuota) {
             // AI 한도·인증 중단: 같은 파일을 3분 뒤 다시 돌 필요가 없다(autoAiStop 이 다음 날·키 저장까지 막는다).
@@ -562,7 +564,7 @@ public final class Backup extends Worker {
     long size = f.length(), time = f.lastModified(), now = System.currentTimeMillis();
     if (size <= 0 || time <= 0 || now - time < 120000 || !same(f, size, time) || !k.equals(key(f)))
       throw new IOException("changed");
-    if (suppressed(v, k)) return;
+    if (suppressed(v, k) || v.ledger(k).getBoolean("attemptLimit" + k, false)) return;
     if (!v.voice(f)) {
       v.ledger(k).edit().putLong("retry" + k, now + DAY).putLong("skip" + k, now + DAY).apply();
       if (manual) v.log("음악·영상 제외");
@@ -619,7 +621,11 @@ public final class Backup extends Worker {
             throw new IOException("proof");
           id = reserved;
         } catch (IOException e) {
-          if (!"HTTP 404".equals(e.getMessage())) throw e;
+          long age = now - p.getLong("reservedAt_" + batch, 0);
+          if (replaceReservation(e.getMessage(), age)) {
+            quarantine(batch);
+            reserved = "";
+          } else if (!"HTTP 404".equals(e.getMessage())) throw e;
         }
       }
     }
@@ -633,20 +639,23 @@ public final class Backup extends Worker {
         || v.ledger(k).contains("autoPending" + k) || v.ledger(k).contains("gemPending" + k);
     if (!autoReady) autoSince = configuredSince();
     boolean eligible = time > cutoff && Rules.eligible(autoSince, time, now, true);
-    boolean autoWanted = shouldAutoTranscribe(autoReady || autoSince > 0, skipAuto, manual, eligible || pending);
-    if (autoWanted && !v.ledger(k).edit().putBoolean("hold" + k, true).commit()) throw new IOException();
+    long accepted = acceptedAt(v.ledger(k).getLong("acceptedAt" + k, 0), pending, eligible || manual, now);
+    boolean autoWanted = shouldAutoTranscribe(autoReady || autoSince > 0, skipAuto, manual, accepted > 0);
+    if (autoWanted && !v.ledger(k).edit().putBoolean("hold" + k, true)
+        .putLong("acceptedAt" + k, accepted).commit()) throw new IOException();
     if (id == null) {
       if (reserved.isEmpty()) {
         reserved = drive.reserve();
-        if (reserved.isEmpty() || !p.edit().putString(batch, reserved).commit())
+        if (reserved.isEmpty() || !p.edit().putString(batch, reserved).putLong("reservedAt_" + batch, now).commit())
           throw new IOException("id");
       }
       final String target = reserved;
       // v1.2.0: 백업된 뒤 대화록이 만들어지기 전까지 통화 목록 맨 위에 진행 중으로 보여 준다.
       if (autoWanted) PendingTranscribe.mark(v, k, name);
       SharedPreferences secrets = v.secure();
-      boolean complete =
-          transfer.send(
+      boolean complete;
+      try {
+        complete = transfer.send(
               f,
               size,
               target,
@@ -694,6 +703,10 @@ public final class Backup extends Worker {
                   return new JSONObject(json).getString("id");
                 }
               });
+      } catch (IOException failure) {
+        if (replaceReservation(failure.getMessage(), 0)) quarantine(batch);
+        throw failure;
+      }
       if (!complete) {
         v.log("이어서 전송 예정 · " + name);
         return;
@@ -705,6 +718,7 @@ public final class Backup extends Worker {
       since = System.currentTimeMillis();
     Archive.Proof proof = new Archive.Proof(id, name, parent, size, time, hash, since);
     Archive.Remote verifiedRemote = drive.fetch(id);
+    if (!proof.valid(verifiedRemote) && id.equals(reserved)) quarantine(batch);
     if (!proof.valid(verifiedRemote)
         || !same(f, size, time)
         || !hash.equals(Archive.hash(f, this::active))
@@ -719,7 +733,7 @@ public final class Backup extends Worker {
         .remove("partial" + k)
         .commit()) throw new IOException();
     if (!reserved.isEmpty()) {
-      p.edit().remove(batch).apply();
+      p.edit().remove(batch).remove("reservedAt_" + batch).apply();
       v.secure().edit().remove(batch).commit();
     }
     if (!indexed.contains(verifiedRemote)) indexed.add(verifiedRemote);
@@ -822,7 +836,7 @@ public final class Backup extends Worker {
   }
 
   static SharedPreferences.Editor clearAttempts(SharedPreferences.Editor e, String k) {
-    e.remove("gemAttempts" + k);
+    e.remove("gemAttempts" + k).remove("attemptLimit" + k);
     for (String en : EngineSettings.ENGINES) e.remove(attemptsKey(en, k));
     return e;
   }
@@ -833,6 +847,7 @@ public final class Backup extends Worker {
     SharedPreferences.Editor e =
         v.ledger(k)
             .edit()
+            .remove("acceptedAt" + k)
             .remove("hold" + k)
             .remove("gemPending" + k)
             .remove("autoPending" + k)
@@ -907,16 +922,13 @@ public final class Backup extends Worker {
         return;
       } catch (Exception e) {
         last = e;
-        String msg = String.valueOf(e.getMessage());
         String next = nextReadyEngine(engines, i);
-        if (next.isEmpty() || !EngineSettings.shouldFallback(msg)) {
+        if (next.isEmpty() || !maySwitch(e, v.secure().contains("draft" + k))) {
+          if (e instanceof ProviderFailure
+              && exhausted(v.ledger(k).getInt(attemptsKey(current, k), 0), v.secure().contains("draft" + k)))
+            halt(k);
           noteAiStopIfAny(e);
           throw e;
-        }
-        // 실패한 엔진의 반쯤 만든 초안은 버리고 다음 엔진이 처음부터 전사한다.
-        try {
-          v.secure().edit().remove("draft" + k).apply();
-        } catch (Exception ignored) {
         }
         v.log(
             EngineSettings.name(current)
@@ -935,7 +947,7 @@ public final class Backup extends Worker {
   // AI 호출(autoTranscribe 안)에서 429·401/403으로 막혔을 때만 자동 정리 중단을 기록한다.
   // Drive API 가 같은 코드를 돌려줘도 이 경로를 타지 않아 AI 엔진이 엉뚱하게 멈추지 않는다.
   void noteAiStopIfAny(Exception e) {
-    String kind = aiStopKind(e);
+    String kind = providerStop(e);
     if (kind.isEmpty()) return;
     recordAiStop(p, kind);
     v.log(
@@ -996,8 +1008,8 @@ public final class Backup extends Worker {
         notifyRun(EngineSettings.name(engine) + " 대화 정리 중");
         String ak = attemptsKey(engine, k);
         int attempts = ledger.getInt(ak, 0);
-        if (attempts >= 3) {
-          ledger.edit().putString("holdNote" + k, "시도 한도 도달").apply();
+        if (exhausted(attempts, false)) {
+          halt(k);
           throw new IOException("uncertain");
         }
         if (!ledger.edit().putInt(ak, attempts + 1).commit()) throw new IOException();
@@ -1014,11 +1026,11 @@ public final class Backup extends Worker {
                 SpeechEngines.transcribeOpenai(
                     AiGuard.client(drive.http, v, engine, secret, false, () -> active() && v.allowed(f)), secret, Vault.MODELS[p.getInt("model", 0)], audio, hint);
           }
-        } catch (IOException e) {
+        } catch (Exception e) {
           // 429(한도)는 시도 횟수에 포함해 3번 뒤 멈추게 하고, 나머지 4xx 거절만 횟수를 되돌린다.
           if (rollbackAttempt(String.valueOf(e.getMessage())))
             ledger.edit().putInt(ak, attempts).commit();
-          throw e;
+          throw new ProviderFailure(e);
         }
         // v1.2.0: 낯선 화자 라벨(상담원·어머니·Speaker 1 등)은 여기서 정규화한다.
         text = Continuous.normalizeSpeakers(text);
@@ -1030,7 +1042,7 @@ public final class Backup extends Worker {
               k, "환각 의심 건너뜀", EngineSettings.name(engine) + " 대화 정리 건너뜀 · 환각 의심");
           return;
         }
-        if (!Continuous.formatted(text)) throw new IOException("incomplete");
+        if (!Continuous.formatted(text)) throw new ProviderFailure(new IOException("incomplete"));
         if (!secrets.edit().putString(cache, text).commit()) throw new IOException();
       } finally {
         copy.delete();
@@ -1061,8 +1073,7 @@ public final class Backup extends Worker {
         new JSONObject().put("recorded", Long.toString(f.lastModified())).put("audioId", id);
     if (!v.allowed(f)) throw new IOException("changed");
     String result =
-        drive.upload(
-            Drive.info(parent, name).put("id", txt).put("appProperties", outProps),
+        uploadDraft(ledger, k, Drive.info(parent, name).put("id", txt).put("appProperties", outProps),
             RequestBody.create(MediaType.get("text/plain; charset=utf-8"), bytes));
     if (!txt.equals(result) || !text.equals(drive.read(result))) throw new IOException("proof");
     // 새 녹음 원패스 정리(요약·맥락 교정·이름 추천 캐시). 실패해도 저장된 전사문은 그대로 둔다.
@@ -1079,6 +1090,7 @@ public final class Backup extends Worker {
     SharedPreferences.Editor e =
         ledger
             .edit()
+            .remove("acceptedAt" + k)
             .remove("hold" + k)
             .remove("gemPending" + k)
             .remove("autoPending" + k)
@@ -1131,8 +1143,8 @@ public final class Backup extends Worker {
         notifyRun("Gemini 대화 정리 중");
         String ak = attemptsKey(EngineSettings.GEMINI, k);
         int attempts = ledger.getInt(ak, 0);
-        if (attempts >= 3) {
-          ledger.edit().putString("holdNote" + k, "시도 한도 도달").apply();
+        if (exhausted(attempts, false)) {
+          halt(k);
           throw new IOException("uncertain");
         }
         if (!ledger.edit().putInt(ak, attempts + 1).commit()) throw new IOException();
@@ -1146,11 +1158,11 @@ public final class Backup extends Worker {
           } finally {
             rememberGeminiDeletes(gem.failedDeletes);
           }
-        } catch (IOException e) {
+        } catch (Exception e) {
           // 429·5xx 는 시도 횟수에 포함하고(429 롤백 제거), 나머지 4xx 거절만 횟수를 되돌린다.
           if (rollbackAttempt(String.valueOf(e.getMessage())))
             ledger.edit().putInt(ak, attempts).commit();
-          throw e;
+          throw new ProviderFailure(e);
         }
         text = Continuous.normalizeSpeakers(text);
         // 타임스탬프 환각 필터: 실제 길이(+여유)보다 뒤 시각으로 찍힌 가짜 줄은 지운다.
@@ -1159,7 +1171,7 @@ public final class Backup extends Worker {
           skipAutoForever(k, "환각 의심 건너뜀", "Gemini 대화 정리 건너뜀 · 환각 의심");
           return;
         }
-        if (!Continuous.formatted(text)) throw new IOException("incomplete");
+        if (!Continuous.formatted(text)) throw new ProviderFailure(new IOException("incomplete"));
         if (!secrets.edit().putString(cache, text).commit()) throw new IOException();
       } finally {
         copy.delete();
@@ -1189,8 +1201,7 @@ public final class Backup extends Worker {
         new JSONObject().put("recorded", Long.toString(f.lastModified())).put("audioId", id);
     if (!v.allowed(f)) throw new IOException("changed");
     String result =
-        drive.upload(
-            Drive.info(parent, name).put("id", txt).put("appProperties", props),
+        uploadDraft(ledger, k, Drive.info(parent, name).put("id", txt).put("appProperties", props),
             RequestBody.create(MediaType.get("text/plain; charset=utf-8"), bytes));
     if (!txt.equals(result) || !text.equals(drive.read(result))) throw new IOException("proof");
     // 새 녹음 원패스 정리(요약·맥락 교정·이름 추천 캐시). 실패해도 저장된 전사문은 그대로 둔다.
@@ -1207,6 +1218,7 @@ public final class Backup extends Worker {
     SharedPreferences.Editor e =
         ledger
             .edit()
+            .remove("acceptedAt" + k)
             .remove("hold" + k)
             .remove("gemPending" + k)
             .remove("autoPending" + k)
@@ -1291,5 +1303,61 @@ public final class Backup extends Worker {
 
   private boolean transcriptionConfigured() {
     return configuredSince() > 0 || !AiKeys.firstReady(v).isEmpty();
+  }
+
+  // 공급자 호출 내부의 오류만 엔진 변경과 AI 중단 판단에 사용한다.
+  static final class ProviderFailure extends IOException {
+    ProviderFailure(Exception cause) { super(cause.getMessage(), cause); }
+  }
+
+  static String providerStop(Exception error) {
+    return error instanceof ProviderFailure ? aiStopKind(error) : "";
+  }
+
+  static boolean maySwitch(Exception error, boolean hasDraft) {
+    return !hasDraft && error instanceof ProviderFailure
+        && !"AI disabled".equals(error.getMessage())
+        && EngineSettings.shouldFallback(error.getMessage());
+  }
+
+  static boolean replaceReservation(String failure, long age) {
+    return "proof".equals(failure) || "HTTP 409".equals(failure)
+        || "HTTP 410".equals(failure) || "HTTP 400".equals(failure)
+        || ("HTTP 404".equals(failure) && age >= DAY);
+  }
+
+  private void quarantine(String batch) throws Exception {
+    // 세션이 이전 식별자에 붙은 채 재사용되지 않도록 먼저 끊는다.
+    if (!v.secure().edit().remove(batch).commit()
+        || !p.edit().putString("stale_" + batch, p.getString(batch, ""))
+            .remove(batch).remove("reservedAt_" + batch).commit()) throw new IOException("session");
+    index.clear();
+  }
+
+  static long acceptedAt(long prior, boolean pending, boolean eligible, long now) {
+    return prior > 0 ? prior : pending || eligible ? now : 0;
+  }
+
+  static boolean exhausted(int attempts, boolean hasDraft) {
+    return attempts >= 3 && !hasDraft;
+  }
+
+  private void halt(String k) throws IOException {
+    PendingTranscribe.clear(v, k);
+    if (!v.ledger(k).edit().putBoolean("attemptLimit" + k, true)
+        .putBoolean("hold" + k, true).putString("holdNote" + k, "시도 한도 도달 · 직접 재시도 필요")
+        .commit()) throw new IOException("ledger");
+  }
+
+  private String uploadDraft(SharedPreferences ledger, String k, JSONObject info, RequestBody body)
+      throws Exception {
+    try {
+      return drive.upload(info, body);
+    } catch (IOException e) {
+      if (replaceReservation(e.getMessage(), 0)) {
+        ledger.edit().putString("staleTxt" + k, info.getString("id")).remove("txtId" + k).commit();
+      }
+      throw e;
+    }
   }
 }

@@ -1632,6 +1632,8 @@ public final class MainActivity extends Activity {
                   "한 건만 대화 정리할까요?",
                   f.getAbsolutePath() + "\n백업 후 유료 대화 정리를 요청합니다. 재시도 시 비용이 다시 발생할 수 있어요.",
                   () -> {
+                    if (!Backup.clearAttempts(v.ledger(id).edit(), id)
+                        .remove("attemptLimit" + id).remove("holdNote" + id).commit()) return;
                     Backup.now(v, id);
                     show(0);
                   });
