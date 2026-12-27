@@ -653,7 +653,7 @@ public final class Recorder extends Service {
       lastSavedId = id;
       lastSavedAt = startedAt;
       complete = true;
-      String draft = t == null ? "" : LiveTranscriber.buildDraft(t.lines());
+      String draft = t == null ? "" : t.draft();
       if (!draft.isEmpty() && !LocalStore.saveIfUnchanged(this, id, "", draft)) draft = "";
       if (!localOnly && !NewCallPipeline.isLocalOnly(new Vault(this)))
         FullRetranscribe.start(this, id, out, draft);

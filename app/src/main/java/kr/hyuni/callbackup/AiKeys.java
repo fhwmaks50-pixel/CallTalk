@@ -32,7 +32,7 @@ final class AiKeys {
       String value = key == null ? "" : key.trim();
       if (value.isEmpty()) return false;
       if (!v.secure().edit().putString(EngineSettings.keyName(engine), value).commit()) return false;
-      AiGuard.invalidate(engine);
+      invalidate(v, engine);
       syncLegacy(v, engine);
       Backlog.clearAuthStop(v);
       SummaryBackfill.clearAuthStop(v);
@@ -46,7 +46,7 @@ final class AiKeys {
   static boolean remove(Vault v, String engine) {
     try {
       if (!v.secure().edit().remove(EngineSettings.keyName(engine)).commit()) return false;
-      AiGuard.invalidate(engine);
+      invalidate(v, engine);
       SharedPreferences p = v.p;
       p.edit().putBoolean(EngineSettings.prefOn(engine), false).apply();
       String legacy = EngineSettings.legacyPref(engine);
@@ -76,7 +76,7 @@ final class AiKeys {
       e.remove(atKey);
     }
     e.apply();
-    if (!on) AiGuard.invalidate(engine);
+    if (!on) invalidate(v, engine);
     syncLegacy(v, engine);
     if (on) {
       Backlog.clearAuthStop(v);
@@ -168,5 +168,11 @@ final class AiKeys {
   // True when the engine has a key and its use switch is on.
   static boolean ready(Vault v, String engine) {
     return v != null && engine != null && has(v, engine) && on(v.p, engine);
+  }
+
+  private static synchronized void invalidate(Vault v, String engine) {
+    String name = "revision_" + engine;
+    v.p.edit().putLong(name, v.p.getLong(name, 0) + 1).apply();
+    AiGuard.invalidate(engine);
   }
 }

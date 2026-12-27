@@ -339,7 +339,7 @@ final class LiveTranscriber {
   // ── thread-safe getters ──
 
   synchronized List<Line> lines() {
-    return new ArrayList<>(lines);
+    return window(lines);
   }
 
   synchronized String status() {
@@ -376,6 +376,7 @@ final class LiveTranscriber {
     if (c == null || c.pcm == null || c.pcm.length < SAMPLE_RATE) return; // 0.5초 미만
     if (!chunkOn || engine.isEmpty() || engineOff || finished) return;
     if (isSilent(c.pcm, c.pcm.length)) return; // 조용한 조각은 API 낭비 방지
+    synchronized (this) { gaps.add(c.startMs); }
     if (pending.incrementAndGet() > 2) {
       pending.decrementAndGet();
       return;
@@ -398,7 +399,7 @@ final class LiveTranscriber {
                 failures = 0;
                 if (!got.isEmpty()) {
                   lines.addAll(got);
-                  while (lines.size() > MAX_LINES) lines.remove(0);
+                  if (!Gemini.partial(text)) gaps.remove(c.startMs);
                   status = baseStatus;
                 }
               }
@@ -444,7 +445,7 @@ final class LiveTranscriber {
       return SpeechEngines.transcribeGroq(http, key, f);
     if (EngineSettings.OPENAI.equals(engineId))
       return SpeechEngines.transcribeOpenai(http, key, openaiModel, f, hint);
-    return new Gemini(http, key, cfg, hint).transcribe(f);
+    return new Gemini(http, key, cfg, hint).transcribe(vault, f);
   }
 
   // 온디바이스 whisper.cpp 전사 훅. 현재 빌드에는 whisper_jni(.so)가 없어 LocalModel.engineReady() 가
@@ -481,6 +482,7 @@ final class LiveTranscriber {
   private void submitTail(Chunk c) {
     if (!chunkOn || engine.isEmpty() || engineOff) return;
     if (isSilent(c.pcm, c.pcm.length)) return;
+    synchronized (this) { gaps.add(c.startMs); }
     pending.incrementAndGet();
     try {
       queue.execute(
@@ -498,7 +500,7 @@ final class LiveTranscriber {
               if (!got.isEmpty()) {
                 synchronized (LiveTranscriber.this) {
                   lines.addAll(got);
-                  while (lines.size() > MAX_LINES) lines.remove(0);
+                  if (!Gemini.partial(text)) gaps.remove(c.startMs);
                 }
               }
             } catch (Exception ignored) {
@@ -527,5 +529,26 @@ final class LiveTranscriber {
     engineOff = true;
     queue.shutdownNow();
     status = "전사 설정 변경 · 녹음만 진행 중이에요";
+  }
+
+  private final java.util.TreeSet<Long> gaps = new java.util.TreeSet<>();
+
+  static List<Line> window(List<Line> all) {
+    return new ArrayList<>(all.subList(Math.max(0, all.size() - MAX_LINES), all.size()));
+  }
+
+  synchronized String draft() { return withGaps(lines, gaps); }
+
+  static String withGaps(List<Line> all, java.util.SortedSet<Long> missing) {
+    String body = buildDraft(all);
+    if (missing.isEmpty()) return body;
+    StringBuilder header = new StringBuilder("요약: 실시간 녹음 초안 · 누락 가능 구간 ")
+        .append(missing.size()).append("개");
+    int n = 0;
+    for (long at : missing) {
+      if (++n > 12) { header.append(" …"); break; }
+      header.append(" ").append(Transcript.clock(at));
+    }
+    return header + (body.isEmpty() ? "\n" + Transcript.SEPARATOR_LINE : body.substring(body.indexOf('\n')));
   }
 }

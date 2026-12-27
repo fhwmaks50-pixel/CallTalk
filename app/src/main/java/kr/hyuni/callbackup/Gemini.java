@@ -73,6 +73,8 @@ final class Gemini {
   }
 
   String transcribe(File f) throws Exception {
+    if (f.length() > SpeechAudio.LIMIT)
+      return SpeechAudio.parts(f, f.getParentFile(), this::transcribe);
     String mime =
         "audio/"
             + f.getName()
@@ -153,7 +155,7 @@ final class Gemini {
       // 백업 중단과 분리된 정리 요청도 키·엔진·개인정보 검사는 유지한다.
       boolean deleted = false;
       try (Response ignored = client.newCall(api("/v1beta/" + name).delete().build()).execute()) {
-        deleted = true;
+        deleted = deletionConfirmed(ignored.code());
       } catch (IOException ignored) {
       }
       if (!deleted) {
@@ -161,7 +163,7 @@ final class Gemini {
         cleanup.interceptors().removeIf(i -> i instanceof DriveAuth);
         try (Response r =
             cleanup.build().newCall(api("/v1beta/" + name).delete().build()).execute()) {
-          deleted = r.isSuccessful() || r.code() == 404;
+          deleted = deletionConfirmed(r.code());
         } catch (IOException ignored) {
         }
       }
@@ -253,5 +255,21 @@ final class Gemini {
     if (s.length() <= max) return s;
     String cut = s.substring(0, max).trim();
     return cut.isEmpty() ? "" : cut + "…";
+  }
+
+  static boolean deletionConfirmed(int code) { return code == 404 || code >= 200 && code < 300; }
+
+  static boolean partial(String text) { return text != null && text.contains(PARTIAL_NOTE); }
+
+  String transcribe(Vault vault, File f) throws Exception {
+    try { return transcribe(f); }
+    finally {
+      if (!failedDeletes.isEmpty()) synchronized (Backup.GEMINI_DELETE_LOCK) {
+        java.util.Set<String> queue = new java.util.HashSet<>(vault.p.getStringSet(
+            "geminiDeleteQueue", java.util.Collections.emptySet()));
+        queue.addAll(failedDeletes);
+        vault.p.edit().putStringSet("geminiDeleteQueue", queue).commit();
+      }
+    }
   }
 }

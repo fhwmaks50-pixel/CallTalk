@@ -47,25 +47,10 @@ final class FullRetranscribe {
 
   static void start(Context context, String id, File audio, String draftRaw) {
     if (context == null || id == null || id.isEmpty() || audio == null || !audio.isFile()) return;
-    if (!RUNNING.add(id)) return;
-    final Context app = context.getApplicationContext();
-    try {
-      Thread th =
-          new Thread(
-              () -> {
-                try {
-                  run(app, id, audio, draftRaw);
-                } finally {
-                  RUNNING.remove(id);
-                }
-              },
-              "calltalk-full-retranscribe");
-      th.setDaemon(true);
-      th.start();
-    } catch (Exception e) {
-      RUNNING.remove(id);
-    }
+    FieldTranscriptionWorker.enqueue(context.getApplicationContext(), id, audio, draftRaw);
   }
+
+  static boolean retryable(int attempts) { return attempts >= 0 && attempts < 2; }
 
   // 자동 맥락 교정을 보내도 되는지(순수 함수 — 단위 테스트 대상). 로컬 전용·오프라인·꺼진 엔진·키 없음은 거부.
   static boolean autoCorrectAllowed(
@@ -81,43 +66,47 @@ final class FullRetranscribe {
     return AiGuard.contextCorrectAllowed(localOnly, online, engineOn) && hasKey;
   }
 
-  static void run(Context app, String id, File audio, String draftRaw) {
+  static boolean run(Context app, String id, File audio, String draftRaw, String engine) {
     try {
       Vault v = new Vault(app);
-      if (LocalStore.deleted(app, id) || NewCallPipeline.isLocalOnly(v) || !v.online()) return;
-      String engine = AiKeys.firstReady(v);
-      if (engine.isEmpty() || !AiKeys.ready(v, engine) || EngineSettings.WHISPER.equals(engine)) return;
+      if (LocalStore.deleted(app, id) || NewCallPipeline.isLocalOnly(v)) return true;
+      if (!v.online()) return false;
+      if (engine.isEmpty() || !AiKeys.ready(v, engine) || EngineSettings.WHISPER.equals(engine)) return true;
       String key = AiKeys.get(v, engine);
-      if (key.isEmpty()) return;
+      if (key.isEmpty()) return true;
       int mi = v.p.getInt("model", 0);
       if (mi < 0 || mi >= Vault.MODELS.length) mi = 0;
       String openaiModel = Vault.MODELS[mi];
       // 안전 가드: 실제 재생 길이가 3초 미만이면 자동 전사를 하지 않는다.
       long durationMs = Recordings.durationOf(audio);
-      if (skipAutoForDuration(true, durationMs)) return;
-      if (!AiGuard.current(v, engine, key, false) || LocalStore.deleted(app, id)) return;
+      if (skipAutoForDuration(true, durationMs)) return true;
+      if (!AiGuard.current(v, engine, key, false) || LocalStore.deleted(app, id)) return true;
       String text = RoomActivity.transcribeFull(app, engine, key, openaiModel, "", audio,
           AiGuard.client(Drive.HTTP, v, engine, key, false, () -> !LocalStore.deleted(app, id)), true);
-      if (!AiGuard.current(v, engine, key, false) || text == null || text.trim().isEmpty()) return;
+      if (!AiGuard.current(v, engine, key, false)) return true;
+      if (text == null || text.trim().isEmpty()) return false;
       // 타임스탬프 환각 필터: 실제 길이(+여유)보다 뒤 시각으로 찍힌 가짜 줄은 지운다.
       // 모든 줄이 지워지면 빈 결과로 보아 저장하지 않는다(환각 드라마 방지).
       if (durationMs > 0) {
         text = filterTranscript(text, durationMs);
-        if (emptyAfterFilter(text)) return;
+        if (emptyAfterFilter(text)) return false;
       }
       String expected = draftRaw == null ? "" : draftRaw;
       String current = LocalStore.read(app, id);
       // 그새 사용자가 방에서 고쳤거나 다른 전사본이 들어왔으면 덮어쓰지 않는다.
-      if (!current.equals(expected)) return;
-      if (!LocalStore.saveIfUnchanged(app, id, current, text)) return;
+      if (!current.equals(expected)) return true;
+      if (!LocalStore.saveIfUnchanged(app, id, current, text)) return !LocalStore.read(app, id).equals(expected);
       TempUpgradePolicy.clear(v.p, id);
       Recorder.fullDoneSeq++;
       Recorder.notifyChanged();
       // 2) 전체 전사가 끝난 시점에 이 전사본만 대상으로 맥락 교정을 딱 한 번 실행한다.
+      if (Gemini.partial(text)) return true;
       String finalText = correctOnce(app, v, id, audio, text);
       // 3) 이어서 브리핑·마인드맵을 만든다(교정이 건너뛰어져도 독립적으로 진행).
       briefingOnce(app, v, id, finalText);
-    } catch (Exception ignored) {
+      return true;
+    } catch (Exception failure) {
+      return !Backup.aiStopKind(failure).isEmpty() && !SummaryBackfillPolicy.STOP_429.equals(Backup.aiStopKind(failure));
     }
   }
 

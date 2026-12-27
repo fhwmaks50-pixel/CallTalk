@@ -229,10 +229,12 @@ public final class RecordingActivity extends ChatBase {
   }
 
   // 1분 조각 전사 확정 줄을 줄어들거나 늘어난 만큼만 다시 그린다.
+  LiveTranscriber.Line shownFirst;
+
   void syncLines() {
     List<LiveTranscriber.Line> lines = Recorder.liveLines();
     int n = lines.size();
-    if (n < shownLines) {
+    if (n < shownLines || (shownLines > 0 && n > 0 && shownFirst != lines.get(0))) {
       // 새 녹음이 시작되어 목록이 줄어든 경우: 힌트만 남기고 다시 그린다.
       linesBox.removeAllViews();
       linesBox.addView(hintBox, new LinearLayout.LayoutParams(-1, -2));
@@ -247,6 +249,7 @@ public final class RecordingActivity extends ChatBase {
         linesBox.addView(lineRow(l), new LinearLayout.LayoutParams(-1, -2));
         grew = true;
       }
+      shownFirst = lines.get(0);
       shownLines = n;
       if (grew && atBottom) {
         scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));

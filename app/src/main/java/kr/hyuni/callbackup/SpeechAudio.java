@@ -54,7 +54,8 @@ final class SpeechAudio {
           ByteBuffer pcm = codec.getOutputBuffer(j);
           pcm.position(info.offset);
           pcm.limit(info.offset + info.size);
-          if (w.length() + info.size > 25000000) throw new IOException("limit");
+          until = System.nanoTime() + TimeUnit.SECONDS.toNanos(90);
+          if (w.length() + info.size > Integer.MAX_VALUE) throw new IOException("limit");
           while (pcm.hasRemaining()) w.getChannel().write(pcm);
         }
         codec.releaseOutputBuffer(j, false);
@@ -67,7 +68,7 @@ final class SpeechAudio {
       int n = (int) w.length() - 44,
           rate = result.getInteger(MediaFormat.KEY_SAMPLE_RATE),
           ch = result.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
-      if (n <= 0 || n > 24999956) throw new IOException("limit");
+      if (n <= 0 || n % (2 * ch) != 0) throw new IOException("limit");
       ByteBuffer h = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN);
       h.putInt(0x46464952)
           .putInt(n + 36)
@@ -87,6 +88,62 @@ final class SpeechAudio {
     } finally {
       ex.release();
       if (codec != null) codec.release();
+    }
+  }
+
+  static final int LIMIT = 24_000_000;
+  interface Processor { String process(File part) throws Exception; }
+
+  static String parts(File source, File cache, Processor processor) throws Exception {
+    if (source.length() <= LIMIT) return processor.process(source);
+    File decoded = File.createTempFile("speech_", ".wav", cache);
+    try {
+      decode(source, decoded);
+      return splitWave(decoded, LIMIT, processor);
+    } finally { decoded.delete(); }
+  }
+
+  static String splitWave(File wave, int limit, Processor processor) throws Exception {
+    try (RandomAccessFile input = new RandomAccessFile(wave, "r")) {
+      byte[] header = new byte[44];
+      input.readFully(header);
+      ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
+      int channels = h.getShort(22), rate = h.getInt(24), frame = channels * 2;
+      long length = input.length() - 44;
+      if (rate <= 0 || channels <= 0 || h.getShort(34) != 16 || length <= 0
+          || length % frame != 0 || limit < 44 + frame) throw new IOException("invalid pcm");
+      int max = (limit - 44) / frame * frame;
+      byte[] buffer = new byte[65536];
+      StringBuilder joined = new StringBuilder();
+      boolean partial = false, untimed = false;
+      for (long offset = 0; offset < length; offset += max) {
+        if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException();
+        File part = File.createTempFile("part_", ".wav", wave.getParentFile());
+        try {
+          int size = (int) Math.min(max, length - offset);
+          try (FileOutputStream out = new FileOutputStream(part)) {
+            out.write(LiveTranscriber.wavHeader(size, rate, channels, 16));
+            for (int left = size; left > 0;) {
+              int n = Math.min(left, buffer.length);
+              input.readFully(buffer, 0, n);
+              out.write(buffer, 0, n);
+              left -= n;
+            }
+          }
+          String body = processor.process(part);
+          java.util.List<LiveTranscriber.Line> lines = LiveTranscriber.parseFormatted(body,
+              (offset / frame) * 1000L / rate);
+          if (lines.isEmpty()) throw new IOException("empty segment");
+          partial |= Gemini.partial(body);
+          untimed |= body.contains(SpeechEngines.UNTIMED);
+          for (LiveTranscriber.Line line : lines)
+            joined.append("\n[").append(Transcript.clock(line.ms)).append("] ")
+                .append(line.speaker).append(": ").append(line.text);
+        } finally { part.delete(); }
+      }
+      String result = "요약: " + (untimed ? SpeechEngines.UNTIMED : "구간별 전사")
+          + "\n" + Transcript.SEPARATOR_LINE + joined;
+      return partial ? Gemini.markPartial(result) : result;
     }
   }
 }

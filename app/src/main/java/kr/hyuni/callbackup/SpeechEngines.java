@@ -338,6 +338,8 @@ final class SpeechEngines {
   }
 
   static String transcribeGroq(OkHttpClient http, String key, File f) throws Exception {
+    if (f.length() > SpeechAudio.LIMIT)
+      return SpeechAudio.parts(f, f.getParentFile(), part -> transcribeGroq(http, key, part));
     try (Response r = http.newCall(groqRequest(key, f)).execute()) {
       String body = r.body() == null ? "" : r.body().string();
       if (!r.isSuccessful()) throw new IOException("HTTP " + r.code());
@@ -348,6 +350,8 @@ final class SpeechEngines {
   }
 
   static String transcribeDeepgram(OkHttpClient http, String key, File f) throws Exception {
+    if (f.length() > SpeechAudio.LIMIT)
+      return SpeechAudio.parts(f, f.getParentFile(), part -> transcribeDeepgram(http, key, part));
     try (Response r = http.newCall(deepgramRequest(key, f)).execute()) {
       String body = r.body() == null ? "" : r.body().string();
       if (!r.isSuccessful()) throw new IOException("HTTP " + r.code());
@@ -357,7 +361,8 @@ final class SpeechEngines {
     }
   }
 
-  // Uses verbose_json when the model supports it and falls back to plain text at 00:00 otherwise.
+  static final String UNTIMED = "구간별 시각 정보 없음";
+  static boolean supportsVerbose(String model) { return "whisper-1".equals(model); }
   static String transcribeOpenai(OkHttpClient http, String key, String model, File f)
       throws Exception {
     return transcribeOpenai(http, key, model, f, "");
@@ -366,20 +371,24 @@ final class SpeechEngines {
   // prompt carries partner name and the user's own vocabulary as context hints for OpenAI.
   static String transcribeOpenai(OkHttpClient http, String key, String model, File f, String prompt)
       throws Exception {
-    try (Response r = http.newCall(openaiVerboseRequest(key, model, f, prompt)).execute()) {
+    if (f.length() > SpeechAudio.LIMIT)
+      return SpeechAudio.parts(f, f.getParentFile(), part -> transcribeOpenai(http, key, model, part, prompt));
+    if (supportsVerbose(model)) try (Response r = http.newCall(openaiVerboseRequest(key, model, f, prompt)).execute()) {
       String body = r.body() == null ? "" : r.body().string();
       if (r.code() == 401 || r.code() == 429) throw new IOException("HTTP " + r.code());
       if (r.isSuccessful()) {
         String text = segmentsTranscript(body, "상대");
         if (Continuous.formatted(text)) return text;
+        throw new IOException("incomplete");
       }
+      throw new IOException("HTTP " + r.code());
     }
     try (Response r = http.newCall(openaiPlainRequest(key, model, f, prompt)).execute()) {
       String body = r.body() == null ? "" : r.body().string();
       if (!r.isSuccessful()) throw new IOException("HTTP " + r.code());
       String plain = new JSONObject(body).optString("text", "").trim();
       if (plain.isEmpty()) throw new IOException("incomplete");
-      return build("", Collections.singletonList(new Segment(0, "상대", plain)));
+      return build(UNTIMED, Collections.singletonList(new Segment(0, "상대", plain)));
     }
   }
 

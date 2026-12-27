@@ -521,6 +521,7 @@ public final class RoomActivity extends ChatBase {
   @Override
   protected void onPause() {
     super.onPause();
+    Recorder.removeListener(fieldListener);
     // Leaving the room (or the app) queues any edited transcript for a quiet Drive upload.
     PendingQueue.flush(this);
   }
@@ -661,7 +662,9 @@ public final class RoomActivity extends ChatBase {
       retranscribeSheet();
       return;
     }
-    runRetranscribe(engine, true);
+    if (!FullRetranscribe.RUNNING.contains(id))
+      FullRetranscribe.start(this, id, new File(audio), doc == null ? "" : doc.raw);
+    syncFieldProgress();
   }
 
   // ── 단톡방 스타일 녹음 방 ──
@@ -1995,11 +1998,14 @@ public final class RoomActivity extends ChatBase {
     long durationMs = Recordings.durationOf(source);
     if (FullRetranscribe.skipAutoForDuration(auto, durationMs))
       throw new IOException("short");
+    if (source.length() > SpeechAudio.LIMIT)
+      return SpeechAudio.parts(source, app.getCacheDir(),
+          part -> transcribeFull(app, engine, key, openaiModel, person, part, http, false));
     PromptConfig cfg = PromptStore.get(app);
     String hint = VocabDict.hint(new Vault(app).p.getString(VocabDict.PREF, ""), person);
     String text;
     if (EngineSettings.GEMINI.equals(engine)) {
-      text = new Gemini(http, key, cfg, hint).transcribe(source);
+      text = new Gemini(http, key, cfg, hint).transcribe(new Vault(app), source);
     } else if (EngineSettings.GROQ.equals(engine)) {
       text = SpeechEngines.transcribeGroq(http, key, source);
     } else if (EngineSettings.DEEPGRAM.equals(engine)) {
@@ -2032,6 +2038,10 @@ public final class RoomActivity extends ChatBase {
     }
     final String openaiModel = Vault.MODELS[new Vault(this).p.getInt("model", 0)];
     final Context app = getApplicationContext();
+    if (transcribing || (recording && !FullRetranscribe.RUNNING.add(id))) {
+      updateTranscribeBanner();
+      return;
+    }
     transcribing = true;
     transcribingEngine = engineName;
     updateTranscribeBanner();
@@ -2163,7 +2173,7 @@ public final class RoomActivity extends ChatBase {
                         rows.notifyDataSetChanged();
                         setResult(RESULT_OK);
                         if (roomTab == 1) renderBriefing();
-                        toast("다시 정리했어요");
+                        toast(Gemini.partial(result) ? "부분 전사만 저장됐어요 · 원음을 확인해 주세요" : "다시 정리했어요");
                       });
                 }
               } catch (Exception e) {
@@ -2174,6 +2184,7 @@ public final class RoomActivity extends ChatBase {
                         if (!isDestroyed() && !isFinishing()) toast(engineName + " 다시 정리 실패 · " + msg);
                       });
               } finally {
+                if (recording) FullRetranscribe.RUNNING.remove(id);
                 if (clip != null) clip.delete();
                 runOnUiThread(
                     () -> {
@@ -3004,6 +3015,10 @@ public final class RoomActivity extends ChatBase {
   @Override
   protected void onResume() {
     super.onResume();
+    if (recording) {
+      Recorder.addListener(fieldListener);
+      syncFieldProgress();
+    }
     KeyOverlay.offerClipboardKey(this);
     refreshContextButton();
   }
@@ -3259,5 +3274,30 @@ public final class RoomActivity extends ChatBase {
         .setNegativeButton("입력 유지", null)
         .setPositiveButton("최신 내용 다시 열기", (dialog, which) -> recreate())
         .show();
+  }
+
+  private final Recorder.Listener fieldListener = this::syncFieldProgress;
+
+  private void syncFieldProgress() {
+    if (!recording || id == null || isFinishing() || isDestroyed() || transcribing) return;
+    if (FullRetranscribe.RUNNING.contains(id)) {
+      transcribeBanner.setText("전체 전사 중 · 완료되면 대화가 갱신돼요");
+      transcribeBanner.setVisibility(View.VISIBLE);
+      return;
+    }
+    updateTranscribeBanner();
+    if (doc == null || draft != null || selfEdit) return;
+    String before = doc.raw;
+    worker.execute(() -> {
+      String current = LocalStore.read(this, id);
+      if (current.isEmpty() || before.equals(current)) return;
+      ui(() -> {
+        if (draft != null || selfEdit || doc == null || !before.equals(doc.raw)) return;
+        doc = new Transcript(current);
+        find(term);
+        rows.notifyDataSetChanged();
+        updateBadge();
+      });
+    });
   }
 }

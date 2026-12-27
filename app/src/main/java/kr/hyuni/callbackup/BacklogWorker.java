@@ -248,6 +248,10 @@ public final class BacklogWorker extends Worker {
               Drive.info(a.parent, a.name + ".txt").put("id", txtId).put("appProperties", props),
               RequestBody.create(MediaType.get(TXT_MIME), bytes));
       if (!txtId.equals(result) || !text.equals(d.read(result))) throw new IOException("proof");
+      if (Gemini.partial(text)) {
+        v.log("부분 전사만 저장됨 · 원음 보존, 다시 정리 필요");
+        return "skip";
+      }
       Backlog.markDone(v, a.id, today);
       v.log("기존 미정리 대화 정리 · " + a.name);
       return "done";

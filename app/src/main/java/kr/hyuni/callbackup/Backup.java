@@ -349,6 +349,14 @@ public final class Backup extends Worker {
         // 사용자가 삭제한 통화(폰 원본이 남아 있어도)는 다시 올리지 않는다.
         if (suppressed(v, k)) continue;
         if (manual == null && v.ledger(k).getBoolean("attemptLimit" + k, false)) continue;
+        if (v.ledger(k).contains("partialText" + k)) {
+          String partialId = v.ledger(k).getString("partialText" + k, "");
+          String updated;
+          try { updated = drive.read(partialId); }
+          catch (IOException unavailable) { continue; }
+          if (Gemini.partial(updated) || !Continuous.formatted(updated)) continue;
+          if (!v.ledger(k).edit().remove("partialText" + k).commit()) continue;
+        }
         // 사용자가 전사를 끈 경우에만 기존 보류를 해제한다. 키 읽기 실패는 일시 중단이다.
         if (v.ledger(k).getBoolean("hold" + k, false) && !transcriptionConfigured()) {
           releaseHold(k, "엔진 꺼짐");
@@ -974,6 +982,7 @@ public final class Backup extends Worker {
     for (JSONObject r : drive.list(parent, "name=" + Drive.quote(name))) {
       JSONObject a = r.optJSONObject("appProperties");
       if (a != null && id.equals(a.optString("audioId")) && r.optLong("size") > 0) {
+        if (partialResult(k, r.getString("id"), drive.read(r.getString("id")))) return;
         finishEngine(ledger, secrets, k, engine);
         return;
       }
@@ -1076,6 +1085,7 @@ public final class Backup extends Worker {
         uploadDraft(ledger, k, Drive.info(parent, name).put("id", txt).put("appProperties", outProps),
             RequestBody.create(MediaType.get("text/plain; charset=utf-8"), bytes));
     if (!txt.equals(result) || !text.equals(drive.read(result))) throw new IOException("proof");
+    if (partialResult(k, result, text)) return;
     // 새 녹음 원패스 정리(요약·맥락 교정·이름 추천 캐시). 실패해도 저장된 전사문은 그대로 둔다.
     try {
       NewCallPipeline.afterTranscribe(v.c, v, drive, txt, f.getName(), text, () -> active() && v.allowed(f));
@@ -1109,6 +1119,7 @@ public final class Backup extends Worker {
     for (JSONObject r : drive.list(parent, "name=" + Drive.quote(name))) {
       JSONObject a = r.optJSONObject("appProperties");
       if (a != null && id.equals(a.optString("audioId")) && r.optLong("size") > 0) {
+        if (partialResult(k, r.getString("id"), drive.read(r.getString("id")))) return;
         finishGemini(ledger, secrets, k);
         return;
       }
@@ -1204,6 +1215,7 @@ public final class Backup extends Worker {
         uploadDraft(ledger, k, Drive.info(parent, name).put("id", txt).put("appProperties", props),
             RequestBody.create(MediaType.get("text/plain; charset=utf-8"), bytes));
     if (!txt.equals(result) || !text.equals(drive.read(result))) throw new IOException("proof");
+    if (partialResult(k, result, text)) return;
     // 새 녹음 원패스 정리(요약·맥락 교정·이름 추천 캐시). 실패해도 저장된 전사문은 그대로 둔다.
     try {
       NewCallPipeline.afterTranscribe(v.c, v, drive, txt, f.getName(), text, () -> active() && v.allowed(f));
@@ -1359,5 +1371,13 @@ public final class Backup extends Worker {
       }
       throw e;
     }
+  }
+
+  private boolean partialResult(String k, String id, String text) throws IOException {
+    if (!Gemini.partial(text)) return false;
+    if (!v.ledger(k).edit().putBoolean("hold" + k, true).putString("partialText" + k, id)
+        .putString("holdNote" + k, "부분 전사 · 원음 보존").commit()) throw new IOException("hold");
+    v.log("부분 전사만 저장됨 · 원음 보존, 다시 정리 필요");
+    return true;
   }
 }
