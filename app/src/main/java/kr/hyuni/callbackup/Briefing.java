@@ -63,6 +63,7 @@ final class Briefing {
     // 인터뷰 템플릿 (질문·답변)
     final List<Qa> qa = new ArrayList<>();
     String fp = "";
+    String generated = TEMPLATE_DEFAULT;
     long at;
 
     boolean hasTemplate(String t) {
@@ -205,7 +206,7 @@ final class Briefing {
 
   private static boolean merge(Context c, String id, Data d) {
     Data old = loadRaw(c, id);
-    if (old != null) d.fillMissingFrom(old);
+    mergeCurrent(d, old);
     d.at = System.currentTimeMillis();
     File f = fileFor(c, id);
     return LocalStore.saveFile(f, d.toJson().toString());
@@ -298,7 +299,7 @@ final class Briefing {
   }
 
   static String transcriptForAi(String raw) {
-    return SummaryBackfillPolicy.transcriptForAi(raw);
+    return SummaryBackfillPolicy.balancedTranscript(raw);
   }
 
   // AI가 돌려준 글을 Data로. JSON을 못 읽으면 '요약:/브리핑:/마인드맵:' 줄글 형식으로 한 번 더 시도.
@@ -321,7 +322,7 @@ final class Briefing {
     String s = reply.replace("\ufeff", "").trim();
     if (s.isEmpty()) return null;
     Data d = parseJsonTemplate(s, t);
-    if (d != null && d.hasTemplate(t)) return d;
+    if (d != null && d.hasTemplate(t)) { d.generated = t; return d; }
     return null;
   }
 
@@ -484,5 +485,28 @@ final class Briefing {
       }
     }
     return structured ? d : new Data();
+  }
+
+  static boolean matches(Data data, String raw) {
+    return data != null && data.fp != null && !data.fp.isEmpty()
+        && raw != null && !raw.isEmpty() && data.fp.equals(fingerprint(raw));
+  }
+
+  // 같은 전사문으로 만든 다른 양식만 유지한다. 다시 만든 양식의 빈 배열도 결과다.
+  static void mergeCurrent(Data data, Data old) {
+    if (old == null || data.fp == null || data.fp.isEmpty() || !data.fp.equals(old.fp)) return;
+    if (!TEMPLATE_DEFAULT.equals(data.generated)) {
+      if (data.summary.isEmpty()) data.summary = old.summary;
+      if (data.briefing.isEmpty()) data.briefing.addAll(old.briefing);
+      if (data.root.isEmpty()) data.root = old.root;
+      if (data.branches.isEmpty()) data.branches.addAll(old.branches);
+    }
+    if (!TEMPLATE_MEETING.equals(data.generated)) {
+      if (data.attendees.isEmpty()) data.attendees.addAll(old.attendees);
+      if (data.agenda.isEmpty()) data.agenda.addAll(old.agenda);
+      if (data.decisions.isEmpty()) data.decisions.addAll(old.decisions);
+      if (data.todos.isEmpty()) data.todos.addAll(old.todos);
+    }
+    if (!TEMPLATE_INTERVIEW.equals(data.generated) && data.qa.isEmpty()) data.qa.addAll(old.qa);
   }
 }

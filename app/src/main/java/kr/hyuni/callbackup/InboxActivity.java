@@ -180,7 +180,6 @@ public class InboxActivity extends ChatBase {
     InboxCache.Item cacheItem() {
       String saved = preview == null || preview.startsWith("미리보기 실패") ? "" : preview;
       String sum = summary == null ? "" : summary;
-      if (sum.isEmpty() && !saved.isEmpty()) sum = saved;
       return new InboxCache.Item(id, name, title, audio, size, version, date, saved, modified, sum);
     }
   }

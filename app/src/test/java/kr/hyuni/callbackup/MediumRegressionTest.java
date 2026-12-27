@@ -430,4 +430,62 @@ public class MediumRegressionTest {
     assertTrue(InboxSync.replaceCache(1,1,2,2));
     assertTrue(InboxSync.replaceCache(1,1,0,0));
   }
+
+  @Test public void m29SummaryOnlyKeepsRaw() throws Exception {
+    String original = "요약: old\r\n길이: 77초\r\n" + Transcript.SEPARATOR_LINE + "\r\n[01:12] 화자 3: unit\r\n";
+    String body = Transcript.dialogue(new Transcript(original));
+    assertEquals(original.replace("old", "new"), SpeechEngines.manualEdit(original, "new", body));
+    assertTrue(SpeechEngines.manualEdit(original, "old", body + "X").contains("[01:12] 화자 3: unitX"));
+  }
+
+  @Test public void m30PreviewNotSummary() throws Exception {
+    String body = Transcript.SEPARATOR_LINE + "\n[00:00] 나: unit";
+    assertTrue(SummaryBackfillPolicy.needsSummary("요약: unit\n" + body));
+    assertFalse(SummaryBackfillPolicy.needsSummary("요약: abstract\n" + body));
+    assertFalse(SummaryBackfillPolicy.needsSummary(Gemini.markPartial("요약: unit\n" + body)));
+    assertFalse(source("InboxActivity").contains("sum = saved"));
+  }
+
+  @Test public void m31RejectMalformedCorrection() throws Exception {
+    assertTrue(ContextCorrect.checkedReply("{\"changes\":[]}").isEmpty());
+    assertThrows(IOException.class, () -> ContextCorrect.checkedReply("{}"));
+    assertThrows(IOException.class, () -> ContextCorrect.checkedReply("invalid"));
+    assertThrows(IOException.class, () -> ContextCorrect.checkedReply("[{}]"));
+  }
+
+  @Test public void m32SelectRepeatedText() throws Exception {
+    String raw = "요약: unit\n" + Transcript.SEPARATOR_LINE + "\n[00:00] 나: unit\n[00:03] 상대: unit";
+    List<Integer> hits = ContextCorrect.positions(raw, "unit");
+    assertEquals(2, hits.size());
+    assertEquals(raw, ContextCorrect.applyConfirmed(raw, "unit", "edit"));
+    assertEquals(raw.substring(0,raw.lastIndexOf("unit")) + "edit",
+        ContextCorrect.replaceAt(raw,"unit","edit",hits.get(1)));
+  }
+
+  @Test public void m33NoStaleTemplateMixing() throws Exception {
+    Briefing.Data old = new Briefing.Data();
+    old.fp = Briefing.fingerprint("unit");
+    old.todos.add("old");
+    old.briefing.add("same");
+    Briefing.Data next = Briefing.parse("{\"agenda\":[\"unit\"],\"todos\":[]}", "meeting");
+    next.fp = Briefing.fingerprint("changed");
+    Briefing.mergeCurrent(next,old);
+    assertTrue(next.briefing.isEmpty());
+    assertFalse(Briefing.matches(old,"changed"));
+    next.fp = old.fp;
+    Briefing.mergeCurrent(next,old);
+    assertTrue(next.todos.isEmpty());
+    assertEquals(old.briefing, next.briefing);
+  }
+
+  @Test public void m34CoverMeetingEnd() throws Exception {
+    String raw = "요약: private\n" + Transcript.SEPARATOR_LINE + "\nstart" + "a".repeat(26000)
+        + "center" + "b".repeat(26000) + "end";
+    String sample = Briefing.transcriptForAi(raw);
+    assertTrue(sample.length() <= SummaryBackfillPolicy.MAX_INPUT_CHARS);
+    assertTrue(sample.startsWith("start"));
+    assertTrue(sample.contains("center"));
+    assertTrue(sample.endsWith("end"));
+    assertFalse(sample.contains("private"));
+  }
 }

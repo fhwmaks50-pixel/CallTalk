@@ -79,7 +79,7 @@ final class NewCallPipeline {
         return current;
       String secret = AiKeys.get(v, engine);
       if (secret.isEmpty()) return current;
-      String transcript = SummaryBackfillPolicy.transcriptForAi(current);
+      String transcript = SummaryBackfillPolicy.balancedTranscript(current);
       if (transcript.isEmpty()) return current;
       String system = SummaryBackfillPolicy.systemPrompt(PromptStore.get(c));
       String reply = SummaryBackfill.ask(v, engine, secret, system, transcript);

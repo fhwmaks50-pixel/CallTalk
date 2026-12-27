@@ -208,7 +208,7 @@ public final class SummaryBackfillWorker extends Worker {
       String raw = d.read(t.id);
       if (!stillActive()) return "stop";
       if (!SummaryBackfillPolicy.needsSummary(raw)) return "valid";
-      String transcript = SummaryBackfillPolicy.transcriptForAi(raw);
+      String transcript = SummaryBackfillPolicy.balancedTranscript(raw);
       if (transcript.isEmpty()) return "valid";
 
       String system = SummaryBackfillPolicy.systemPrompt(PromptStore.get(c));

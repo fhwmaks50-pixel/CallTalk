@@ -153,7 +153,7 @@ final class Transcript {
   static String preview(String text, String filename) {
     if (text == null) return "";
     Transcript t = new Transcript(text);
-    if (!t.summary.isEmpty()) return t.summary;
+    if (!t.summary.isEmpty() && !SummaryBackfillPolicy.isPlaceholder(t.summary)) return t.summary;
     for (Line line : t.lines) {
       String body = line.body == null ? "" : line.body.trim();
       if (!body.isEmpty()) return body;

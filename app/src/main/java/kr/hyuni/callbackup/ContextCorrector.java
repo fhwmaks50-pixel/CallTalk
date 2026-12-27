@@ -158,10 +158,9 @@ final class ContextCorrector {
       } catch (Exception e) {
         String msg = String.valueOf(e.getMessage());
         if (msg.startsWith("AI ") || msg.matches("Gemini (401|403|429)|HTTP (401|403|429)")) break;
-        done.edit().putBoolean(mark, true).apply();
+        processed++;
         continue;
       }
-      done.edit().putBoolean(mark, true).apply();
       processed++;
       // 응답을 기다리는 동안 사용자가 이 통화를 직접 고쳤으면 자동 적용하지 않는다.
       if (PendingQueue.blocksWrite(c, owner, item.id) || EditStamp.get(c, item.id) != startStamp)
@@ -174,9 +173,11 @@ final class ContextCorrector {
       }
       if (!owner.equals(v.owner())) break;
       if (!res.pending.isEmpty()) {
-        ContextPending.add(pendingFile(c), item.id, item.title, res.pending, System.currentTimeMillis());
+        if (!ContextPending.add(pendingFile(c), item.id, item.title, res.pending, System.currentTimeMillis())) continue;
         notifyPending(c, item, owner);
       }
+      if (owner.equals(v.owner()) && generation == AiGuard.generation(engine))
+        done.edit().putBoolean(mark, true).apply();
     }
     return processed;
   }
@@ -268,7 +269,7 @@ final class ContextCorrector {
                 .optString("content", "");
       }
     }
-    return ContextCorrect.parse(reply);
+    return ContextCorrect.checkedReply(reply);
   }
 
   static void notifyPending(Context c, InboxCache.Item item) {

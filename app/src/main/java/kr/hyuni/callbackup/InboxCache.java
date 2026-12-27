@@ -175,7 +175,7 @@ final class InboxCache {
 
   // Updates one cached item's content version and preview (e.g. after a speaker flip) in place.
   static boolean update(File file, String owner, String id, String version, String preview) {
-    return update(file, owner, id, version, 0, "", preview);
+    return update(file, owner, id, version, 0, null, preview);
   }
 
   // Updates version, modifiedTime, summary and preview after a local edit or re-transcription.
@@ -191,7 +191,7 @@ final class InboxCache {
           item.version = version == null ? "" : version;
           item.preview = preview == null ? "" : preview;
           if (modified > 0) item.modified = modified;
-          if (summary != null && !summary.isEmpty()) item.summary = summary;
+          if (summary != null) item.summary = summary;
           found = true;
         }
       }

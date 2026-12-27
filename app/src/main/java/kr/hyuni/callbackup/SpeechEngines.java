@@ -449,4 +449,20 @@ final class SpeechEngines {
     }
     return "다시 시도해 주세요";
   }
+
+  static String manualEdit(String before, String summary, String body) {
+    Transcript source = new Transcript(before);
+    String value = Transcript.cleanSummary(summary);
+    if (body == null || body.trim().isEmpty()) return "";
+    String eol = source.raw.contains("\r\n") ? "\r\n" : "\n";
+    boolean sameBody = Transcript.dialogue(source).equals(body.replace("\r\n", "\n"));
+    if (!sameBody) {
+      Transcript parsed = new Transcript(body);
+      if (!Continuous.formatted(body) || parsed.headerEnd >= 0) return manual(value, body);
+      String header = source.headerEnd < 0 ? Transcript.SEPARATOR_LINE + eol : source.raw.substring(0, source.headerEnd);
+      String next = header + (header.endsWith("\n") ? "" : eol) + body.replace("\r\n", "\n").replace("\n", eol);
+      return SummaryBackfillPolicy.manualSummary(next, value);
+    }
+    return value.equals(source.summary) ? source.raw : SummaryBackfillPolicy.manualSummary(source.raw, value);
+  }
 }

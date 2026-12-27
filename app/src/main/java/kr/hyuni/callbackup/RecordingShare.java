@@ -137,7 +137,7 @@ final class RecordingShare {
     }
     try {
       Briefing.Data d = Briefing.load(c, t.id);
-      if (d != null) {
+      if (Briefing.matches(d, ct.transcript)) {
         if (d.summary != null && !d.summary.trim().isEmpty()) ct.summary = d.summary;
         ct.briefing.addAll(d.briefing);
         ct.root = d.root == null ? "" : d.root;

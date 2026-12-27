@@ -1493,7 +1493,10 @@ public final class RoomActivity extends ChatBase {
                 Briefing.Data data = Briefing.parse(reply, tpl);
                 if (data == null || !data.hasTemplate(tpl)) throw new java.io.IOException("empty");
                 data.fp = fp;
-                // 기존 기본 브리핑 등 다른 템플릿 캐시가 있으면 비어 있는 칸만 채워 보존한다.
+                if (LocalStore.deleted(app, id)) return;
+                if ((local && !startRaw.equals(LocalStore.read(app, id)))
+                    || (!local && !owner.equals(v.owner())))
+                  throw new java.io.IOException("conflict");
                 if (!Briefing.save(app, id, data)) throw new java.io.IOException("briefing");
                 runOnUiThread(
                     () -> {
@@ -2214,7 +2217,7 @@ public final class RoomActivity extends ChatBase {
         "저장",
         true,
         () -> {
-          String raw = SpeechEngines.manual(sum.getText().toString(), body.getText().toString());
+          String raw = SpeechEngines.manualEdit(before, sum.getText().toString(), body.getText().toString());
           if (raw.isEmpty()) {
             toast("대사를 한 줄 이상 적어 주세요");
             return;
@@ -2849,25 +2852,40 @@ public final class RoomActivity extends ChatBase {
   }
 
   void applyContextSuggestion(ContextPending.Item it) {
-    File file = new File(getFilesDir(), ContextPending.FILE);
-    String before = doc == null ? "" : doc.raw;
-    if (!before.contains(it.before)) {
-      ContextPending.remove(file, id, it.before);
+    chooseCorrection(it, it.after, false);
+  }
+
+  private void chooseCorrection(ContextPending.Item it, String word, boolean custom) {
+    String raw = doc == null ? "" : doc.raw;
+    List<Integer> hits = ContextCorrect.positions(raw, it.before);
+    if (hits.isEmpty()) {
+      ContextPending.remove(new File(getFilesDir(), ContextPending.FILE), id, it.before);
       toast("원문이 바뀌어서 이 제안을 넘겼어요");
       checkContextPending();
       return;
     }
-    String after = ContextCorrect.applyConfirmed(before, it.before, it.after);
-    if (after.equals(before)) {
-      ContextPending.remove(file, id, it.before);
-      toast("원문이 바뀌어서 이 제안을 넘겼어요");
-      checkContextPending();
+    if (hits.size() == 1) {
+      saveCorrection(it, raw, hits.get(0), word, custom);
       return;
     }
-    applyLocal(before, after, () -> {
-      ContextPending.remove(file, id, it.before);
-      toast("제안을 적용했어요");
-      checkContextPending();
+    String[] choices = new String[hits.size()];
+    for (int n = 0; n < choices.length; n++) {
+      int at = hits.get(n), end = at + it.before.length();
+      choices[n] = (n + 1) + ". " + raw.substring(Math.max(0, at - 32), at) + "【" + it.before
+          + "】" + raw.substring(end, Math.min(raw.length(), end + 32));
+    }
+    new AlertDialog.Builder(this).setTitle("고칠 위치를 선택해 주세요")
+        .setItems(choices, (dialog, which) -> saveCorrection(it, raw, hits.get(which), word, custom))
+        .setNegativeButton("취소", null).show();
+  }
+
+  private void saveCorrection(ContextPending.Item it, String raw, int at, String word, boolean custom) {
+    if (doc == null || !raw.equals(doc.raw)) { toast("대화가 바뀌었어요. 다시 선택해 주세요"); return; }
+    String next = ContextCorrect.replaceAt(raw, it.before, word, at);
+    applyLocal(raw, next, () -> {
+      ContextPending.remove(new File(getFilesDir(), ContextPending.FILE), id, it.before);
+      if (custom) { refreshContextButton(); offerVocabAdd(word); }
+      else checkContextPending();
     });
   }
 
@@ -2953,27 +2971,7 @@ public final class RoomActivity extends ChatBase {
 
   // '직접 입력'으로 바꾼 문구를 대화 본문에 반영하고, 입력한 단어를 자주 쓰는 단어에 등록할지 묻는다.
   void applyContextCustom(ContextPending.Item it, String userWord) {
-    File file = new File(getFilesDir(), ContextPending.FILE);
-    String before = doc == null ? "" : doc.raw;
-    if (!before.contains(it.before)) {
-      ContextPending.remove(file, id, it.before);
-      toast("원문이 바뀌어서 이 제안을 넘겼어요");
-      checkContextPending();
-      return;
-    }
-    String after = ContextCorrect.applyConfirmed(before, it.before, userWord);
-    if (after.equals(before)) {
-      ContextPending.remove(file, id, it.before);
-      toast("원문이 바뀌어서 이 제안을 넘겼어요");
-      checkContextPending();
-      return;
-    }
-    applyLocal(before, after, () -> {
-      ContextPending.remove(file, id, it.before);
-      toast("직접 입력으로 바꿨어요");
-      refreshContextButton();
-      offerVocabAdd(userWord);
-    });
+    chooseCorrection(it, userWord, true);
   }
 
   // 직접 입력한 단어가 아직 '자주 쓰는 단어'에 없고 한도 안이면 등록할지 묻는다.

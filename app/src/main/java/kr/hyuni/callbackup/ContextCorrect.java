@@ -151,14 +151,38 @@ final class ContextCorrect {
     return text;
   }
 
-  // 사용자가 확인한 제안을 대화 본문(구분선 아래)에서만 첫 번째로 바꾼다. 요약 헤더는 건드리지 않는다.
+  static List<Integer> positions(String text, String before) {
+    List<Integer> hits = new ArrayList<>();
+    if (text == null || before == null || before.isEmpty()) return hits;
+    int start = Math.max(0, Transcript.headerEnd(text));
+    for (int i = text.indexOf(before, start); i >= 0; i = text.indexOf(before, i + before.length()))
+      hits.add(i);
+    return hits;
+  }
+
   static String applyConfirmed(String raw, String before, String after) {
-    String text = raw == null ? "" : raw;
-    if (before == null || before.isEmpty() || after == null) return text;
-    int bodyStart = Transcript.headerEnd(text);
-    if (bodyStart < 0) bodyStart = 0;
-    int at = text.indexOf(before, bodyStart);
-    if (at < 0) return text;
-    return text.substring(0, at) + after + text.substring(at + before.length());
+    List<Integer> hits = positions(raw, before);
+    if (hits.size() != 1) return raw == null ? "" : raw;
+    return replaceAt(raw, before, after, hits.get(0));
+  }
+
+  static String replaceAt(String raw, String before, String after, int at) {
+    if (raw == null || before == null || before.isEmpty() || after == null
+        || at < Math.max(0, Transcript.headerEnd(raw)) || !raw.startsWith(before, at)) return raw;
+    return raw.substring(0, at) + after + raw.substring(at + before.length());
+  }
+
+  static List<Change> checkedReply(String reply) throws java.io.IOException {
+    try {
+      String body = reply.replace("```json", "").replace("```", "").trim();
+      JSONArray rows = body.startsWith("[") ? new JSONArray(body) : new JSONObject(body).getJSONArray("changes");
+      for (int i = 0; i < rows.length(); i++) {
+        JSONObject row = rows.getJSONObject(i);
+        if (!(row.get("before") instanceof String) || !(row.get("after") instanceof String)
+            || row.getString("before").trim().isEmpty() || row.getString("after").trim().isEmpty())
+          throw new java.io.IOException();
+      }
+      return parse(new JSONObject().put("changes", rows).toString());
+    } catch (Exception malformed) { throw new java.io.IOException("incomplete", malformed); }
   }
 }
