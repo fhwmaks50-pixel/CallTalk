@@ -399,38 +399,19 @@ public final class RoomActivity extends ChatBase {
                 foundLocalPath = audio;
               t = new Transcript(text);
             } else {
-              d = new Drive(this);
-              if (!owner.equals(d.owner)) throw new IOException("login");
-              // 빠른 로딩: 미리 받아 둔 영구 전사(filesDir/transcripts)가 있으면 네트워크 없이 바로 연다.
-              String cached = cachedTranscript();
-              Transcript remote = new Transcript(cached != null ? cached : d.read(id));
-              // Original recording still on the phone? Prefer local playback over Drive streaming.
-              String aName = "";
-              if (!audio.isEmpty()) {
-                long aSize = -1;
-                try {
-                  JSONObject am = d.meta(audio);
-                  aName = am.optString("name", "");
-                  aSize = am.optLong("size", -1);
-                } catch (Exception ignored) {
-                }
-                if (!aName.isEmpty()) {
-                  driveAudioName = aName;
-                  driveAudioSize = aSize;
-                  try {
-                    File hit =
-                        LocalAudio.find(
-                            RoomActivity.this, new Vault(RoomActivity.this), aName, aSize);
-                    if (hit != null) foundLocalPath = hit.getAbsolutePath();
-                  } catch (Exception ignored) {
-                  }
-                }
-              }
+              Vault vault = new Vault(this);
+              if (owner.isEmpty() || !owner.equals(vault.owner())) throw new IOException("login");
               PendingEdits.Item pend = PendingQueue.find(this, owner, id);
-              t = pend != null && !pend.text.isEmpty() && !pend.text.equals(remote.raw)
-                  ? new Transcript(pend.text)
-                  : remote;
+              String cached = pend != null && !pend.text.isEmpty() ? pend.text : cachedTranscript();
+              if (cached == null) {
+                d = new Drive(this);
+                if (!owner.equals(d.owner)) throw new IOException("login");
+                cached = d.read(id);
+              }
+              t = new Transcript(cached);
             }
+            PendingEdits.Item pf = local ? null : PendingQueue.find(this, owner, id);
+            boolean conflicted = pf != null && pf.conflict;
             final Drive connected = d;
             final Transcript loadedDoc = t;
             final String foundLocal = foundLocalPath;
@@ -440,12 +421,8 @@ public final class RoomActivity extends ChatBase {
                   localPath = foundLocal;
                   doc = loadedDoc;
                   totalMs = loadedDoc.lengthMs;
-                  try {
-                    PendingEdits.Item pf = PendingQueue.find(RoomActivity.this, owner, id);
-                    if (pf != null && pf.conflict)
-                      toast("Drive 원문이 바뀌어 저장 대기 중인 수정이 있어요 · 대사를 다시 확인해 주세요");
-                  } catch (Exception ignored) {
-                  }
+                  loadedTranscript = true;
+                  if (conflicted) toast("Drive 원문이 바뀌어 저장 대기 중인 수정이 있어요 · 대사를 다시 확인해 주세요");
                   updateBadge();
                   find(query.getText().toString().trim());
                   if (getLastNonConfigurationInstance() instanceof BubbleEdit old) {
@@ -489,11 +466,14 @@ public final class RoomActivity extends ChatBase {
                       jumpIndex = at;
                       list.setSelectionFromTop(listPos(at), dp(24));
                     }
-                    if (!audio.isEmpty()) start(jumpMs);
-                    jumpMs = -1;
+                    if (local || connected != null) {
+                      if (!audio.isEmpty()) start(jumpMs);
+                      jumpMs = -1;
+                    }
                   }
                   checkContextPending();
                 });
+            if (!local) attachDrive(connected);
           } catch (Exception e) {
             ui(() -> time.setText(local ? "로컬 녹음을 불러올 수 없어요" : Drive.explain(e)));
           }
@@ -1527,12 +1507,12 @@ public final class RoomActivity extends ChatBase {
                           && doc.raw.equals(startRaw)
                           && draft == null) {
                         String after = SummaryBackfillPolicy.replaceSummary(doc.raw, data.summary);
-                        if (!after.equals(doc.raw) && applyLocal(doc.raw, after)) {
+                        if (!after.equals(doc.raw)) applyLocal(doc.raw, after, () -> {
                           // 요약 줄만 바뀌었으니 지문을 새 전사문으로 다시 맞춰 '오래된 브리핑' 경고를 막는다.
                           data.fp = Briefing.fingerprint(doc.raw);
                           // fsync 이 드는 저장이라 메인 스레드에서 돌리지 않는다.
                           worker.execute(() -> Briefing.save(app, id, data));
-                        }
+                        });
                       }
                       if (roomTab == 1) renderBriefing();
                       toast(
@@ -1676,7 +1656,7 @@ public final class RoomActivity extends ChatBase {
   }
 
   void enterSelfEdit() {
-    if (drive == null && !local) {
+    if (!loadedTranscript) {
       toast("대화를 불러오는 중이에요");
       return;
     }
@@ -1708,45 +1688,58 @@ public final class RoomActivity extends ChatBase {
     String before = doc.raw;
     String after = Transcript.flipSpeaker(before, index);
     if (after.equals(before)) return;
-    selfEditChanged = true;
-    applyLocal(before, after);
+    applyLocal(before, after, () -> selfEditChanged = true);
   }
 
   // Applies an edited transcript with zero network wait and records the pending upload marker.
   // 저장에 성공했을 때만 화면·캐시·완료 상태를 바꾼다(실패하면 입력을 유지해 다시 시도할 수 있게).
-  boolean applyLocal(String before, String after) {
-    if (after == null || after.equals(before)) return false;
-    if (local) {
-      if (!LocalStore.saveIfUnchanged(this, id, before, after)) {
-        compareEdit(after);
-        return false;
-      }
-      TempUpgradePolicy.markEdited(new Vault(this).p, id);
-    } else {
-      if (!PendingQueue.mark(this, owner, id, before, after)) {
-        new AlertDialog.Builder(this).setMessage("저장 대기열을 읽거나 쓸 수 없어 수정을 보류했어요. 기존 편집은 유지돼요.")
-            .setPositiveButton("확인", null).show();
-        return false;
-      }
-    }
-    EditStamp.bump(this, id);
+  private final java.util.concurrent.ExecutorService edits =
+      java.util.concurrent.Executors.newSingleThreadExecutor();
+  private boolean saving;
+
+  private void applyLocal(String before, String after, Runnable onSaved) {
+    if (after == null || after.equals(before) || saving) return;
+    saving = true;
     editSeq++;
-    Transcript next = new Transcript(after);
-    doc = next;
-    if (next.lengthMs > 0) totalMs = next.lengthMs;
-    // 원문이 바뀌어 적용할 수 없게 된 제안은 바로 정리하고 상단 버튼 상태도 맞춘다.
-    if (ContextPending.prune(new File(getFilesDir(), ContextPending.FILE), id, after))
-      refreshContextButton();
-    updateBadge();
-    find(term);
-    refreshCaches(after);
-    if (roomTab == 1) renderBriefing();
-    setResult(RESULT_OK);
-    rows.notifyDataSetChanged();
-    return true;
+    updateBar();
+    edits.execute(() -> {
+      boolean ok = false;
+      try {
+        ok = local ? LocalStore.saveIfUnchanged(this, id, before, after)
+            : owner.equals(new Vault(this).owner()) && PendingQueue.mark(this, owner, id, before, after);
+        if (ok) {
+          EditStamp.bump(this, id);
+          if (local) TempUpgradePolicy.markEdited(new Vault(this).p, id);
+          ContextPending.prune(new File(getFilesDir(), ContextPending.FILE), id, after);
+          refreshCaches(after);
+        }
+      } catch (Exception ignored) {}
+      boolean saved = ok;
+      if (saved && !local && (isDestroyed() || isFinishing())) PendingQueue.flush(this);
+      String current = !saved && local ? LocalStore.read(this, id) : "";
+      Transcript parsed = saved ? new Transcript(after) : null;
+      ui(() -> {
+        saving = false;
+        updateBar();
+        if (!saved) {
+          if (local) compareEdit(after, current);
+          else new AlertDialog.Builder(this).setMessage("저장 대기열을 읽거나 쓸 수 없어 수정을 보류했어요. 기존 편집은 유지돼요.")
+              .setPositiveButton("확인", null).show();
+          return;
+        }
+        doc = parsed;
+        if (doc.lengthMs > 0) totalMs = doc.lengthMs;
+        refreshContextButton();
+        updateBadge();
+        find(term);
+        if (roomTab == 1) renderBriefing();
+        setResult(RESULT_OK);
+        rows.notifyDataSetChanged();
+        onSaved.run();
+      });
+    });
   }
 
-  // 전화번호만 뜨는 상대의 별칭을 정하면 상단 제목과 상대 말풍선 이름이 바로 바뀐다.
   void updateHeaderTitle() {
     if (title == null) return;
     String when =
@@ -1832,7 +1825,7 @@ public final class RoomActivity extends ChatBase {
   // ───────────────────────── 빠진 대사 추가 ─────────────────────────
 
   void addMissedSheet() {
-    if (doc == null || (drive == null && !local)) {
+    if (doc == null || !loadedTranscript) {
       toast("대화를 불러오는 중이에요");
       return;
     }
@@ -1890,7 +1883,7 @@ public final class RoomActivity extends ChatBase {
             return;
           }
           s.dismiss();
-          if (applyLocal(before, after)) toast("대사를 추가했어요");
+          applyLocal(before, after, () -> toast("대사를 추가했어요"));
         });
   }
 
@@ -1898,7 +1891,7 @@ public final class RoomActivity extends ChatBase {
 
   void retranscribeSheet() {
     if (isFinishing() || isDestroyed()) return;
-    if (doc == null || (drive == null && !local)) {
+    if (doc == null || !loadedTranscript) {
       toast("대화를 불러오는 중이에요");
       return;
     }
@@ -2229,7 +2222,7 @@ public final class RoomActivity extends ChatBase {
             toast("바뀐 내용이 없어요");
             return;
           }
-          if (applyLocal(before, raw)) s.dismiss();
+          applyLocal(before, raw, s::dismiss);
         });
   }
 
@@ -2313,7 +2306,7 @@ public final class RoomActivity extends ChatBase {
   }
 
   void flipSpeakers() {
-    if (drive == null && !local) {
+    if (!loadedTranscript) {
       toast("대화를 불러오는 중이에요");
       return;
     }
@@ -2332,7 +2325,7 @@ public final class RoomActivity extends ChatBase {
       toast("바꿀 화자 표시가 없어요");
       return;
     }
-    if (applyLocal(before, after)) toast("화자를 뒤집었어요 · 다시 누르면 되돌려요");
+    applyLocal(before, after, () -> toast("화자를 뒤집었어요 · 다시 누르면 되돌려요"));
   }
 
   // 빠른 로딩으로 미리 받아 둔 전사(영구 저장소 → 예전 cacheDir). 없으면 null.
@@ -2611,14 +2604,14 @@ public final class RoomActivity extends ChatBase {
   void updateBar() {
     boolean editing = draft != null;
     banner.setVisibility(editing ? View.VISIBLE : View.GONE);
-    input.setEnabled(editing);
+    input.setEnabled(editing && !saving);
     input.setMaxLines(editing ? 4 : 1);
-    boolean active = editing && draft.valid();
+    boolean active = editing && !saving && draft.valid();
     send.setEnabled(active);
     send.setBackground(shape(active ? style.chipOnBg : style.disabledBg, 22));
     send.setImageAlpha(active ? 255 : 90);
-    cancel.setEnabled(true);
-    swap.setEnabled(true);
+    cancel.setEnabled(!saving);
+    swap.setEnabled(!saving);
     if (editing) {
       speaker.setText("수정 중 · " + draft.speaker() + "  " + draft.line.stamp);
       preview.setText(draft.line.body);
@@ -2630,6 +2623,8 @@ public final class RoomActivity extends ChatBase {
   }
 
   void beginEdit(int index) {
+    if (doc == null || index < 0 || index >= doc.lines.size() || saving) return;
+    BubbleEdit target = new BubbleEdit(doc, index);
     if (draft != null && index == draft.index) {
       focusDraft();
       return;
@@ -2639,11 +2634,15 @@ public final class RoomActivity extends ChatBase {
           .setTitle("다른 대사를 수정할까요?")
           .setMessage("지금 입력한 수정 내용은 사라져요.")
           .setNegativeButton("계속 편집", null)
-          .setPositiveButton("전환", (d, n) -> openDraft(new BubbleEdit(doc, index)))
+          .setPositiveButton("전환", (d, n) -> {
+            int at = BubbleEdit.locate(doc, target);
+            if (at < 0 || saving) { toast("대화가 바뀌었어요. 다시 선택해 주세요"); return; }
+            openDraft(new BubbleEdit(doc, at));
+          })
           .show();
       return;
     }
-    openDraft(new BubbleEdit(doc, index));
+    openDraft(target);
   }
 
   void openDraft(BubbleEdit selected) {
@@ -2676,19 +2675,32 @@ public final class RoomActivity extends ChatBase {
     rows.notifyDataSetChanged();
   }
 
-  // Instant local save: text edits apply in memory + cache at once, Drive uploads on room exit.
+  // 저장이 끝난 뒤에만 입력을 비운다.
   void submit() {
-    if (draft == null || !draft.valid()) return;
+    if (draft == null || !draft.valid() || saving) return;
     final BubbleEdit selected = draft;
+    if (!local) { submitAgainst(selected, doc); return; }
+    saving = true;
+    updateBar();
+    edits.execute(() -> {
+      Transcript latest = new Transcript(LocalStore.read(this, id));
+      ui(() -> {
+        saving = false;
+        updateBar();
+        if (draft == selected) submitAgainst(selected, latest);
+      });
+    });
+  }
+
+  private void submitAgainst(BubbleEdit selected, Transcript latest) {
     String before = selected.source.raw;
     String next;
     int targetIndex = selected.index;
-    Transcript latest = local ? new Transcript(LocalStore.read(this, id)) : doc;
     if (!before.equals(latest.raw)) {
       // 편집 중에 다른 대사가 추가되는 등 문서가 바뀌었다: 같은 말풍선을 현재 문서에서 다시 찾는다.
       int at = BubbleEdit.locate(latest, selected);
       if (at < 0) {
-        compareEdit(selected.next());
+        compareEdit(selected.next(), latest.raw);
         return;
       }
       BubbleEdit rebased = new BubbleEdit(latest, at);
@@ -2701,20 +2713,17 @@ public final class RoomActivity extends ChatBase {
     } else {
       next = selected.next();
     }
-    if (!applyLocal(before, next)) return;
-    draft = null;
-    getSystemService(android.view.inputmethod.InputMethodManager.class)
-        .hideSoftInputFromWindow(input.getWindowToken(), 0);
-    input.clearFocus();
-    input.setText("");
-    updateBar();
-    if (targetIndex >= 0 && targetIndex < doc.lines.size())
-      list.setSelectionFromTop(listPos(targetIndex), dp(8));
-    toast("수정했어요");
+    final int at = targetIndex;
+    applyLocal(before, next, () -> {
+      cancelEdit();
+      if (at >= 0 && at < doc.lines.size()) list.setSelectionFromTop(listPos(at), dp(8));
+      toast("수정했어요");
+    });
   }
 
   @Override
   public void finish() {
+    if (saving) { toast("저장 중이에요"); return; }
     if (selfEdit) {
       exitSelfEdit();
       return;
@@ -2854,10 +2863,11 @@ public final class RoomActivity extends ChatBase {
       checkContextPending();
       return;
     }
-    if (!applyLocal(before, after)) return;
-    ContextPending.remove(file, id, it.before);
-    toast("제안을 적용했어요");
-    checkContextPending();
+    applyLocal(before, after, () -> {
+      ContextPending.remove(file, id, it.before);
+      toast("제안을 적용했어요");
+      checkContextPending();
+    });
   }
 
   // '직접 입력' 대화상자: 원문과 AI 추천을 보여 주고, 입력칸(초기값 AI 추천)에
@@ -2957,11 +2967,12 @@ public final class RoomActivity extends ChatBase {
       checkContextPending();
       return;
     }
-    if (!applyLocal(before, after)) return;
-    ContextPending.remove(file, id, it.before);
-    toast("직접 입력으로 바꿨어요");
-    refreshContextButton();
-    offerVocabAdd(userWord);
+    applyLocal(before, after, () -> {
+      ContextPending.remove(file, id, it.before);
+      toast("직접 입력으로 바꿨어요");
+      refreshContextButton();
+      offerVocabAdd(userWord);
+    });
   }
 
   // 직접 입력한 단어가 아직 '자주 쓰는 단어'에 없고 한도 안이면 등록할지 묻는다.
@@ -3015,6 +3026,7 @@ public final class RoomActivity extends ChatBase {
   @Override
   protected void onResume() {
     super.onResume();
+    AliasStore.preload(this, this::applyAlias);
     if (recording) {
       Recorder.addListener(fieldListener);
       syncFieldProgress();
@@ -3183,6 +3195,7 @@ public final class RoomActivity extends ChatBase {
   }
 
   protected void onDestroy() {
+    edits.shutdown();
     MindmapFullscreen.dismiss();
     if (autoRetranscribe != null && page != null) page.removeCallbacks(autoRetranscribe);
     handler.removeCallbacksAndMessages(null);
@@ -3260,8 +3273,7 @@ public final class RoomActivity extends ChatBase {
     }
   }
 
-  private void compareEdit(String draftText) {
-    String current = local ? LocalStore.read(this, id) : doc.raw;
+  private void compareEdit(String draftText, String current) {
     android.widget.TextView text = new android.widget.TextView(this);
     text.setPadding(dp(20), dp(12), dp(20), dp(12));
     text.setTextIsSelectable(true);
@@ -3279,7 +3291,7 @@ public final class RoomActivity extends ChatBase {
   private final Recorder.Listener fieldListener = this::syncFieldProgress;
 
   private void syncFieldProgress() {
-    if (!recording || id == null || isFinishing() || isDestroyed() || transcribing) return;
+    if (!recording || id == null || isFinishing() || isDestroyed() || transcribing || saving) return;
     if (FullRetranscribe.RUNNING.contains(id)) {
       transcribeBanner.setText("전체 전사 중 · 완료되면 대화가 갱신돼요");
       transcribeBanner.setVisibility(View.VISIBLE);
@@ -3299,5 +3311,29 @@ public final class RoomActivity extends ChatBase {
         updateBadge();
       });
     });
+  }
+
+  boolean loadedTranscript;
+
+  private void attachDrive(Drive connected) {
+    try {
+      Vault v = new Vault(this);
+      if (!v.online() || !owner.equals(v.owner())) throw new IOException();
+      Drive d = connected == null ? new Drive(this) : connected;
+      if (!owner.equals(d.owner)) throw new IOException();
+      ui(() -> {
+        drive = d;
+        if (jumpMs >= 0 && !audio.isEmpty()) { start(jumpMs); jumpMs = -1; }
+      });
+      if (audio.isEmpty()) return;
+      JSONObject meta = d.meta(audio);
+      driveAudioName = meta.optString("name");
+      driveAudioSize = meta.optLong("size", -1);
+      File localCopy = LocalAudio.find(this, v, driveAudioName, driveAudioSize);
+      if (localCopy != null) localPath = localCopy.getAbsolutePath();
+      ui(() -> { if (totalMs <= 0 && !ready) probeLength(); });
+    } catch (Exception unavailable) {
+      ui(() -> { if (drive == null) time.setText("오프라인 · 저장된 대화만 표시"); });
+    }
   }
 }

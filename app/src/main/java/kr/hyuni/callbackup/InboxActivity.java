@@ -1024,6 +1024,7 @@ public class InboxActivity extends ChatBase {
         && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
             != PackageManager.PERMISSION_GRANTED) {
       pendingRecordStart = true;
+      if (vault.p.getBoolean("writeDenied", false)) { onAllFilesReturn(); return; }
       requestPermissions(new String[] {Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQ_WRITE);
       return;
     }
@@ -1105,10 +1106,12 @@ public class InboxActivity extends ChatBase {
       return;
     }
     if (code == REQ_WRITE) {
-      if (pendingRecordStart) {
-        pendingRecordStart = false;
-        startRecordingFlow();
-      }
+      boolean denied = checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+          != PackageManager.PERMISSION_GRANTED;
+      vault.p.edit().putBoolean("writeDenied", denied).apply();
+      if (pendingRecordStart && checkSelfPermission(Manifest.permission.RECORD_AUDIO)
+          == PackageManager.PERMISSION_GRANTED) onAllFilesReturn();
+      else pendingRecordStart = false;
       return;
     }
     if (code != REQ_AUDIO) return;
@@ -1360,10 +1363,14 @@ public class InboxActivity extends ChatBase {
   String read(Drive d, Entry e) throws Exception {
     if (LocalStore.isLocal(e.id)) return LocalStore.read(this, e.id);
     if (e.textSize > Drive.MAX_TEXT) throw new IOException("too large");
-    if (!TranscriptStore.validVersion(e.version)) return d.read(e.id);
+    if (!TranscriptStore.validVersion(e.version)) {
+      if (!FastLoad.networkAllowed(vault)) throw new IOException("wifi");
+      return d.read(e.id);
+    }
     // 빠른 로딩: 영구 저장소(filesDir/transcripts) → 예전 cacheDir 순서로 먼저 찾는다.
     String cached = TranscriptStore.read(getFilesDir(), getCacheDir(), e.version);
     if (cached != null) return cached;
+    if (!FastLoad.networkAllowed(vault)) throw new IOException("wifi");
     String s = d.read(e.id);
     try {
       byte[] b = s.getBytes(StandardCharsets.UTF_8);
@@ -1815,6 +1822,7 @@ public class InboxActivity extends ChatBase {
         "추천",
         Sheet.MINT,
         () -> {
+          if (!checkBackupFolder()) return;
           vault.p.edit().putBoolean(PREF_BACKUP_WANTED, true).apply();
           startActivityForResult(Drive.client(this).getSignInIntent(), SIGN_IN);
         });
@@ -1843,7 +1851,18 @@ public class InboxActivity extends ChatBase {
     finishOnboarding();
   }
 
+  boolean checkBackupFolder() {
+    if (FolderAccess.ready(vault)) return true;
+    new AlertDialog.Builder(this).setTitle("녹음 폴더 확인")
+        .setMessage("읽을 수 있는 녹음 폴더와 파일 권한이 필요해요. 설정한 뒤 백업을 시작할 수 있어요.")
+        .setPositiveButton("폴더 및 권한 설정", (d,w) ->
+            startActivity(new Intent(this, MainActivity.class).putExtra("folderSetup", true)))
+        .setNegativeButton("나중에", null).show();
+    return false;
+  }
+
   void showPolicyPicker() {
+    if (!checkBackupFolder()) return;
     Sheet s =
         Sheet.open(
             this,
@@ -1906,7 +1925,7 @@ public class InboxActivity extends ChatBase {
   // 첫 설정에서 '백업 켜두기'를 골랐다면 보관 정책을 확정한 뒤 실제 자동 백업을 켠다.
   void enableWantedBackup() {
     if (vault == null || !vault.p.getBoolean(PREF_BACKUP_WANTED, false)) return;
-    if (vault.owner().isEmpty() || isLocalOnly()) return;
+    if (vault.owner().isEmpty() || isLocalOnly() || !FolderAccess.ready(vault)) return;
     vault.p.edit().putBoolean(PREF_BACKUP_WANTED, false).apply();
     Backup.setEnabled(vault, true);
   }
@@ -2308,6 +2327,7 @@ public class InboxActivity extends ChatBase {
 
   protected void onResume() {
     super.onResume();
+    AliasStore.preload(this, () -> { if (rows != null) rows.notifyDataSetChanged(); });
     screenActive = true;
     Recorder.addListener(recListener);
     recListenerOn = true;
@@ -3273,7 +3293,7 @@ public class InboxActivity extends ChatBase {
         int cap = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
         if (cap > 0 && cap <= 15) return false;
       }
-      return vault.online();
+      return FastLoad.networkAllowed(vault);
     } catch (Exception e) {
       return false;
     }

@@ -163,4 +163,17 @@ final class FastLoadPolicy {
     if (t > 0 && s >= t) return "저장됨 " + counts + " · 완료";
     return "저장됨 " + counts + " · 대기 중";
   }
+
+  static boolean allowNetwork(boolean online, boolean wifiOnly, boolean wifi) {
+    return online && (!wifiOnly || wifi);
+  }
+
+  static boolean authError(String msg) {
+    return "login".equals(msg) || "authEmpty".equals(msg)
+        || (msg != null && (msg.startsWith("HTTP 401") || msg.startsWith("HTTP 403")));
+  }
+
+  static boolean complete(int stored, int total, boolean retry) {
+    return !retry && stored >= total;
+  }
 }

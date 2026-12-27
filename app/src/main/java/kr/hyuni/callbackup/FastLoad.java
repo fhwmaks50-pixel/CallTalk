@@ -217,4 +217,9 @@ final class FastLoad {
     if (c == null) return false;
     return replacePreview(c, v != null ? v.p : new Vault(c).p, oldVersion, version, bytes);
   }
+
+  static boolean networkAllowed(Vault v) {
+    return v != null && !localOnly(v)
+        && FastLoadPolicy.allowNetwork(v.online(), wifiOnly(v.p), v.onWifi());
+  }
 }

@@ -27,7 +27,6 @@ import java.util.List;
 // - 하단: 큰 빨간 '정지' 버튼 → Recorder.stop(this) → 원본 .m4a 마무리·저장 후 finish()
 public final class RecordingActivity extends ChatBase {
   static final int RED = 0xffe5484d;
-  static final long STOP_WAIT_MS = 8000;
   static final int[] SPEAKER_COLORS = {
     0xff0ea5e9, 0xff10b981, 0xfff59e0b, 0xffa78bfa, 0xfff472b6, 0xff38bdf8
   };
@@ -45,15 +44,21 @@ public final class RecordingActivity extends ChatBase {
   boolean sawRecording, stopping, ticking, atBottom = true, shownChunkOff;
   boolean nameDialogShown;
   long lastElapsed;
-  // 정지 후 저장을 기다리는 마감 시각. 화면을 나갔다 돌아와도 이어서 기다리게 한다.
-  long stopDeadline;
+  private EditText nameInput;
+  private String restoredTitle;
   int blinkPhase, idleTicks, shownLines;
   String shownStatus = "";
 
   @Override
   protected void onCreate(Bundle saved) {
     super.onCreate(saved);
+    stopping = Recorder.isFinalizing() || saved != null && saved.getBoolean("stopping");
+    if (saved != null) restoredTitle = saved.getString("recordingTitle");
     buildUi();
+    if (stopping) {
+      stopBtn.setEnabled(false);
+      stopBtn.setText("저장 중…");
+    }
   }
 
   void buildUi() {
@@ -304,16 +309,14 @@ public final class RecordingActivity extends ChatBase {
     stopBtn.setText("저장 중…");
     stopBtn.setBackground(shape(0xffb9bec6, 28));
     Recorder.stop(this);
-    stopDeadline = System.currentTimeMillis() + STOP_WAIT_MS;
-    waitStop(stopDeadline);
+    waitStop();
   }
 
-  // Recorder.stop → 서비스가 PCM 을 AAC(.m4a)로 마무리·색인하고 초안을 저장할 때까지(최대 8초) 기다린다.
+  // Recorder.stop → 서비스가 PCM 을 AAC(.m4a)로 마무리·색인하고 초안을 저장할 때까지 기다린다.
   // 저장이 끝나면 바로 나가지 않고 '녹음 이름 지정' 다이얼로그를 띄운다(자동 전사는 백그라운드에서 계속).
-  void waitStop(long deadline) {
+  void waitStop() {
     if (isFinishing() || isDestroyed()) return;
-    if ((!Recorder.isRecording() && !Recorder.isFinalizing())
-        || System.currentTimeMillis() >= deadline) {
+    if (saveFinished(Recorder.isRecording(), Recorder.isFinalizing())) {
       String err = Recorder.error;
       if (err != null && !err.isEmpty()) {
         showErrorAndFinish();
@@ -330,7 +333,7 @@ public final class RecordingActivity extends ChatBase {
       else finish();
       return;
     }
-    ticker.postDelayed(() -> waitStop(deadline), 60);
+    ticker.postDelayed(this::waitStop, 200);
   }
 
   // 정지 직후 녹음 이름 지정: 표시 이름(title)만 바꾸고 파일 경로·id·전사본은 그대로 둔다.
@@ -340,7 +343,8 @@ public final class RecordingActivity extends ChatBase {
     LinearLayout box = box(false);
     box.setPadding(dp(22), dp(8), dp(22), dp(4));
     final EditText input = new EditText(this);
-    input.setText(Recordings.titleFor(startedAt));
+    nameInput = input;
+    input.setText(restoredTitle == null ? Recordings.titleFor(startedAt) : restoredTitle);
     input.setSingleLine(true);
     input.setTextSize(17);
     input.setTextColor(theme.ink);
@@ -408,8 +412,7 @@ public final class RecordingActivity extends ChatBase {
       ticking = true;
       ticker.post(tick);
     }
-    // v1.2.2: 정지 대기(waitStop) 폴링은 onPause 에서 취소된다. 돌아오면 기다리던 마감 시각으로 이어 간다.
-    if (stopping) waitStop(stopDeadline);
+    if (stopping) waitStop();
   }
 
   @Override
@@ -475,5 +478,15 @@ public final class RecordingActivity extends ChatBase {
         canvas.drawRoundRect(rect, r, r, paint);
       }
     }
+  }
+
+  static boolean saveFinished(boolean recording, boolean finalizing) {
+    return !recording && !finalizing;
+  }
+
+  @Override protected void onSaveInstanceState(Bundle out) {
+    super.onSaveInstanceState(out);
+    out.putBoolean("stopping", stopping);
+    if (nameInput != null) out.putString("recordingTitle", nameInput.getText().toString());
   }
 }

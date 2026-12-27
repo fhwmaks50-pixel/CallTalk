@@ -232,6 +232,7 @@ public final class MainActivity extends Activity {
         (view, sx, sy, osx, osy) -> {
           if (aiTutorial != null) aiTutorial.refresh();
         });
+    if (getIntent().getBooleanExtra("folderSetup", false)) tab = 2;
     renderPage(tab, 0);
     if (fromTutorial) page.postDelayed(this::startAiTutorial, 450);
     if (Build.VERSION.SDK_INT >= 33
@@ -376,6 +377,12 @@ public final class MainActivity extends Activity {
             return;
           }
           if (v.enabled() == on) return;
+          if (on && !FolderAccess.ready(v)) {
+            backupToggle.setChecked(false);
+            show(2);
+            toast("녹음 폴더와 권한을 확인한 뒤 백업을 켜 주세요");
+            return;
+          }
           Backup.setEnabled(v, on);
           if (on && v.owner().isEmpty()) toast("Google 계정을 연결하면 시작해요");
           nextScan = 0;
@@ -939,7 +946,9 @@ public final class MainActivity extends Activity {
             : "android.permission.READ_EXTERNAL_STORAGE";
     boolean audioOk = checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED;
     boolean allOk = Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager();
-    if (audioOk && allOk) {
+    boolean needWrite = FolderAccess.needsWrite(Build.VERSION.SDK_INT,
+        checkSelfPermission("android.permission.WRITE_EXTERNAL_STORAGE") == PackageManager.PERMISSION_GRANTED);
+    if (audioOk && allOk && !needWrite) {
       TextView pill = new TextView(this);
       pill.setText("폰 권한 정상");
       pill.setTextSize(12);
@@ -952,6 +961,9 @@ public final class MainActivity extends Activity {
       pl.bottomMargin = dp(4);
       l.addView(pill, pl);
     } else {
+      if (audioOk && needWrite)
+        btn(l, "녹음 쓰기·삭제 권한 요청", false, () ->
+            requestPermissions(new String[] {"android.permission.WRITE_EXTERNAL_STORAGE"}, 10));
       if (!audioOk)
         btn(
             l,
@@ -1251,6 +1263,7 @@ public final class MainActivity extends Activity {
         .putInt(BackupPolicy.PREF_BATTERY, minBattery)
         .apply();
     Backup.reschedule(v);
+    Backlog.reschedule(v);
     SummaryBackfill.schedule(v);
     rebuild();
   }

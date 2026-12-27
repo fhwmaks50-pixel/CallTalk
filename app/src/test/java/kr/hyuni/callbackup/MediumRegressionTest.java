@@ -109,4 +109,90 @@ public class MediumRegressionTest {
     for (File part : seen) assertFalse(part.exists());
     assertThrows(IOException.class, () -> SpeechAudio.splitWave(wave, 64045, part -> ""));
   }
+
+  private static String source(String name) throws Exception {
+    File main = new File("src/main");
+    if (!main.isDirectory()) main = new File("app/src/main");
+    return new String(Files.readAllBytes(new File(main, "java/kr/hyuni/callbackup/" + name + ".java").toPath()), StandardCharsets.UTF_8);
+  }
+
+  @Test public void m35RelocateAfterConfirmation() throws Exception {
+    BubbleEdit old = new BubbleEdit(new Transcript("[00:00] 나: unit\n[00:03] 상대: two"), 1);
+    assertEquals(-1, BubbleEdit.locate(new Transcript(""), old));
+    assertEquals(0, BubbleEdit.locate(new Transcript("[00:03] 상대: two"), old));
+  }
+
+  @Test public void m36NoWritePermissionLoop() throws Exception {
+    String src = source("InboxActivity");
+    String branch = src.substring(src.indexOf("if (code == REQ_WRITE)"), src.indexOf("if (code != REQ_AUDIO)"));
+    assertTrue(branch.contains("onAllFilesReturn()"));
+    assertFalse(branch.contains("startRecordingFlow()"));
+  }
+
+  @Test public void m37WriteSeparateFromRead() throws Exception {
+    assertTrue(FolderAccess.needsWrite(29, false));
+    assertFalse(FolderAccess.needsWrite(29, true));
+    assertFalse(FolderAccess.needsWrite(30, false));
+  }
+
+  @Test public void m38RequireRecordingFolder() throws Exception {
+    assertFalse(FolderAccess.readable(Arrays.asList(tmp.newFile().getPath())));
+    assertTrue(FolderAccess.readable(Arrays.asList(tmp.newFolder().getPath())));
+  }
+
+  @Test public void m39OfflineRoom() throws Exception {
+    String room = source("RoomActivity");
+    int pending = room.indexOf("PendingEdits.Item pend =");
+    int lookup = room.indexOf("cachedTranscript()", pending);
+    int connect = room.indexOf("d = new Drive(this)", pending);
+    assertTrue(pending > 0 && lookup > pending && connect > lookup);
+    assertTrue(room.contains("if (cached == null)"));
+  }
+
+  @Test public void m40WifiPolicy() throws Exception {
+    assertFalse(FastLoadPolicy.allowNetwork(true, true, false));
+    assertTrue(FastLoadPolicy.allowNetwork(true, false, false));
+    assertFalse(FastLoadPolicy.allowNetwork(false, false, true));
+  }
+
+  @Test public void m41SaveFailureIncomplete() throws Exception {
+    assertFalse(FastLoadPolicy.complete(9, 10, true));
+    assertFalse(FastLoadPolicy.complete(9, 10, false));
+    assertTrue(FastLoadPolicy.complete(10, 10, false));
+  }
+
+  @Test public void m42AuthNotPermanentSkip() throws Exception {
+    assertTrue(FastLoadPolicy.authError("HTTP 401"));
+    assertTrue(FastLoadPolicy.authError("login"));
+    assertTrue(FastLoadPolicy.authError("HTTP 403"));
+    assertFalse(FastLoadPolicy.authError("HTTP 404"));
+  }
+
+  @Test public void m43ApplyBacklogConstraints() throws Exception {
+    assertTrue(source("MainActivity").contains("Backlog.reschedule(v)"));
+    assertTrue(source("Backlog").contains("schedule(v.c, v, ExistingWorkPolicy.REPLACE)"));
+  }
+
+  @Test public void m44SaveBeforePublishing() throws Exception {
+    String room = source("RoomActivity");
+    int begin = room.indexOf("private void applyLocal(");
+    int queue = room.indexOf("edits.execute(", begin);
+    int disk = room.indexOf("LocalStore.saveIfUnchanged(", begin);
+    int publish = room.indexOf("onSaved.run()", begin);
+    assertTrue(begin > 0 && begin < queue && queue < disk && disk < publish);
+    assertTrue(room.contains("edits.shutdown()"));
+  }
+
+  @Test public void m45ContactsOffMain() throws Exception {
+    String aliases = source("AliasStore");
+    int guard = aliases.indexOf("android.os.Looper.myLooper()");
+    assertTrue(guard >= 0 && guard < aliases.indexOf(".query("));
+    assertFalse(AliasStore.confirmedUnsaved((Set<String>) null, "unit"));
+  }
+
+  @Test public void m46WaitForFinalize() throws Exception {
+    assertFalse(RecordingActivity.saveFinished(false, true));
+    assertFalse(RecordingActivity.saveFinished(true, false));
+    assertTrue(RecordingActivity.saveFinished(false, false));
+  }
 }

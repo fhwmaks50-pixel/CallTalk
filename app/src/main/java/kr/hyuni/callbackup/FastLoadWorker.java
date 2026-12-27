@@ -46,7 +46,7 @@ public final class FastLoadWorker extends Worker {
   boolean stillActive() {
     return !isStopped()
         && FastLoad.enabled(v.p)
-        && !FastLoad.localOnly(v)
+        && FastLoad.networkAllowed(v)
         && !v.owner().isEmpty();
   }
 
@@ -118,8 +118,8 @@ public final class FastLoadWorker extends Worker {
             continue;
           }
           if (!TranscriptStore.save(c.getFilesDir(), it.version, bytes)) {
-            skipped++;
-            continue;
+            retry = true;
+            break;
           }
           done++;
           storedNow++;
@@ -128,12 +128,15 @@ public final class FastLoadWorker extends Worker {
           String msg = String.valueOf(e.getMessage());
           // 취소(토글 OFF·로그아웃·정지)나 OkHttp의 "Canceled"는 건너뛰기로 남기지 않고 루프를 멈춘다.
           if (FastLoadPolicy.shouldAbortDownload(stillActive() && !isStopped(), msg)) break;
-          if (TXT_TOO_LARGE.equals(msg) || msg.startsWith("HTTP 404") || msg.startsWith("HTTP 403")) {
+          if (FastLoadPolicy.authError(msg)) {
+            retry = true;
+            break;
+          }
+          if (TXT_TOO_LARGE.equals(msg) || msg.startsWith("HTTP 404")) {
             FastLoad.markSkip(v, it.version);
             skipped++;
             continue;
           }
-          if ("login".equals(msg) || msg.startsWith("HTTP 401")) break; // 인증 문제는 다음 기회에
           if (Continuous.transientError(e)) {
             retry = true;
             break;
@@ -144,7 +147,9 @@ public final class FastLoadWorker extends Worker {
       }
 
       // 중간에 건너뛴 항목은 total 에서 빼, 저장된 수와 같아지면 '완료' 상태로 수렴하게 한다.
-      FastLoad.markDone(v, storedNow, FastLoadPolicy.totalAfterRun(total, skipped, storedNow));
+      int target = FastLoadPolicy.totalAfterRun(total, skipped, storedNow);
+      if (FastLoadPolicy.complete(storedNow, target, retry)) FastLoad.markDone(v, storedNow, target);
+      else FastLoad.markProgress(v, storedNow, target, false);
       boolean active = stillActive();
       boolean more = active && !retry && FastLoadPolicy.hasMore(pending.size(), skipped, done);
       if (more) FastLoad.continueWork(c, v); // 남은 건은 다음 실행이 이어받는다
@@ -152,7 +157,7 @@ public final class FastLoadWorker extends Worker {
       if (active && !retry) gcStalePreviews(owner);
       return retry ? Result.retry() : Result.success();
     } catch (Exception e) {
-      if (Continuous.transientError(e)) return Result.retry();
+      if (FastLoadPolicy.authError(e.getMessage()) || Continuous.transientError(e)) return Result.retry();
       return Result.success();
     } finally {
       drive = null;

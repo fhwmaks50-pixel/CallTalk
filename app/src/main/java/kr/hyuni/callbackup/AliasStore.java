@@ -63,7 +63,7 @@ final class AliasStore {
     if (auto.isEmpty()) sugg = suggestions(c, rawTitle);
     if (auto.isEmpty() && sugg.isEmpty())
       return new AliasRecommendations.Resolved(rawTitle, false);
-    boolean inContacts = isInContacts(c, rawTitle);
+    boolean inContacts = !confirmedUnsaved(c, rawTitle);
     return AliasRecommendations.resolve(rawTitle, "", auto, sugg, inContacts);
   }
 
@@ -210,14 +210,20 @@ final class AliasStore {
   private static volatile Set<String> contactNumbers;
   private static final Object CONTACTS_LOCK = new Object();
 
+  private static final java.util.concurrent.atomic.AtomicLong contactsEpoch =
+      new java.util.concurrent.atomic.AtomicLong();
+
   static void clearContactsMemo() {
+    contactsEpoch.incrementAndGet();
     contactNumbers = null;
   }
 
   private static Set<String> contactNumbers(Context c) {
     Set<String> cached = contactNumbers;
     if (cached != null) return cached;
+    if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) return null;
     synchronized (CONTACTS_LOCK) {
+      long epoch = contactsEpoch.get();
       if (contactNumbers != null) return contactNumbers;
       Set<String> out = new HashSet<>();
       try (Cursor cur =
@@ -236,6 +242,7 @@ final class AliasStore {
       } catch (Exception ignored) {
         return null;
       }
+      if (!Profiles.allowed(c) || contactsEpoch.get() != epoch) return null;
       contactNumbers = out;
       return out;
     }
@@ -258,5 +265,13 @@ final class AliasStore {
 
   static boolean confirmedUnsaved(Set<String> known, String number) {
     return !number.isEmpty() && known != null && !known.contains(number);
+  }
+
+  static void preload(ChatBase screen, Runnable refresh) {
+    if (!Profiles.allowed(screen) || screen.worker.isShutdown()) return;
+    Context app = screen.getApplicationContext();
+    screen.worker.execute(() -> {
+      if (contactNumbers(app) != null) screen.ui(refresh);
+    });
   }
 }

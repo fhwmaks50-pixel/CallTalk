@@ -133,7 +133,13 @@ final class Backlog {
   }
 
   // 백업과 같은 조건(와이파이·충전·배터리 하한)으로 15분마다 조용히 돈다.
+  static void reschedule(Vault v) { schedule(v.c, v, ExistingWorkPolicy.REPLACE); }
+
   private static void schedule(Context c, Vault v) {
+    schedule(c, v, ExistingWorkPolicy.KEEP);
+  }
+
+  private static void schedule(Context c, Vault v, ExistingWorkPolicy nowPolicy) {
     try {
       WorkManager w = WorkManager.getInstance(c);
       if (!enabled(v.p) || localOnly(v) || v.owner().isEmpty()) {
@@ -151,7 +157,7 @@ final class Backlog {
               .build());
       w.enqueueUniqueWork(
           WORK_NOW,
-          ExistingWorkPolicy.KEEP,
+          nowPolicy,
           new OneTimeWorkRequest.Builder(BacklogWorker.class)
               .setConstraints(cs)
               .setBackoffCriteria(BackoffPolicy.LINEAR, 30, TimeUnit.SECONDS)

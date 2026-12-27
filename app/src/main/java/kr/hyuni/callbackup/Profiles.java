@@ -63,6 +63,9 @@ final class Profiles {
     waiting.clear();
     // 연락처가 바뀌었을 수 있으니 AI 이름 표시에 쓰는 연락처 번호 캐시도 다시 읽게 한다.
     AliasStore.clearContactsMemo();
+    AliasStore.preload(screen, () -> {
+      if (screen.list != null) screen.list.invalidateViews();
+    });
     if (screen.list != null) screen.list.invalidateViews();
   }
 
