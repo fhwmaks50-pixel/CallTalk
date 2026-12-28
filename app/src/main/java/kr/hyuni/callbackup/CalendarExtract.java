@@ -10,9 +10,13 @@ import org.json.JSONObject;
 final class CalendarExtract {
   private CalendarExtract() {}
 
-  // 통화 파일 이름의 날짜(없으면 now)를 기준일로.
-  static LocalDate anchorOf(String audioName, long nowMs) {
-    long ms = Transcript.date(audioName == null ? "" : audioName, nowMs);
+  // 기준일: 파일 이름의 녹음 일시 → 없으면 녹음 파일 시각(recordedMs) → 없으면 지금.
+  static LocalDate anchorOf(String audioName, long recordedMs) {
+    String name = audioName == null ? "" : audioName;
+    long fallback = recordedMs > 0 ? recordedMs : System.currentTimeMillis();
+    long ms;
+    if (Transcript.DATE.matcher(name).find()) ms = Transcript.date(name, fallback);
+    else ms = fallback;
     return Instant.ofEpochMilli(ms).atZone(ZoneId.systemDefault()).toLocalDate();
   }
 
@@ -51,23 +55,13 @@ final class CalendarExtract {
     if (raw == null) return null;
 
     String dateText = obj.optString("dateText", "").trim();
+    // 통화에서 날짜를 모호하게 말했거나(언젠가·나중에) 정정·복수로 말했으면(모레 말고 내일)
+    // 인공지능이 채운 날짜를 믿지 않고 날짜 없음·낮은 확신으로 둔다.
+    if (CalendarDates.isAmbiguous(dateText)) return undated(raw);
     LocalDate resolved = CalendarDates.resolve(dateText, anchor);
     if (resolved == null && raw.hasDate()) resolved = raw.parsedDate();
     if (resolved == null) resolved = CalendarDates.resolve(raw.date, anchor);
-    if (resolved == null) {
-      // 날짜가 없거나 모호 → high 로 두지 않고 등록하지 않는다.
-      CalendarEvent undated =
-          new CalendarEvent(
-              raw.title,
-              "",
-              raw.startTime,
-              raw.durationMin,
-              raw.location,
-              raw.memo,
-              CalendarEvent.LOW,
-              raw.isStoreReservation);
-      return undated;
-    }
+    if (resolved == null) return undated(raw);
     String iso = resolved.toString();
     // 숫자(date)로만 줬든 상대 표현(dateText)으로만 줬든, 해석된 날짜가 있으면 신뢰하고
     // 상대 표현은 기준일(anchor)로 이미 정확히 다시 계산했으므로 원래 확신도를 그대로 둔다.
@@ -75,7 +69,21 @@ final class CalendarExtract {
     return out;
   }
 
+  private static CalendarEvent undated(CalendarEvent raw) {
+    return new CalendarEvent(
+        raw.title,
+        "",
+        raw.startTime,
+        raw.durationMin,
+        raw.location,
+        raw.memo,
+        CalendarEvent.LOW,
+        raw.isStoreReservation,
+        raw.storeKnown);
+  }
+
   // 응답에서 첫 JSON 객체(또는 배열의 첫 객체)를 찾는다. 코드 펜스·설명 문장이 섞여도 괜찮다.
+  // 단, 첫 '{'/'[' 부터의 구조가 깨졌으면 그 안쪽 객체를 주워 쓰지 않고 null 을 돌려준다.
   static JSONObject firstObject(String reply) {
     if (reply == null) return null;
     String text = reply.replace("```json", "```").replace("```JSON", "```");
@@ -88,20 +96,20 @@ final class CalendarExtract {
       char ch = text.charAt(i);
       if (ch == '{') {
         String candidate = sliceBalanced(text, i, '{', '}');
-        if (candidate != null) {
-          try {
-            return new JSONObject(candidate);
-          } catch (Exception ignored) {
-          }
+        if (candidate == null) return null;
+        try {
+          return new JSONObject(candidate);
+        } catch (Exception e) {
+          return null;
         }
       } else if (ch == '[') {
         String candidate = sliceBalanced(text, i, '[', ']');
-        if (candidate != null) {
-          try {
-            JSONArray arr = new JSONArray(candidate);
-            if (arr.length() > 0) return arr.optJSONObject(0);
-          } catch (Exception ignored) {
-          }
+        if (candidate == null) return null;
+        try {
+          JSONArray arr = new JSONArray(candidate);
+          return arr.length() > 0 ? arr.optJSONObject(0) : null;
+        } catch (Exception e) {
+          return null;
         }
       }
     }

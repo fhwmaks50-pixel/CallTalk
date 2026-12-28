@@ -33,6 +33,7 @@ final class NewCallPipeline {
       String txtId,
       String audioName,
       String rawText,
+      long recordedMs,
       BooleanSupplier active) {
     if (context == null
         || v == null
@@ -54,7 +55,7 @@ final class NewCallPipeline {
       // v1.2.6: 캘린더 약속 연동이 켜져 있을 때만 약속 한 건을 찾아 저장·알림·등록한다(꺼짐이면 아무 일 없음).
       if (alive.getAsBoolean()) {
         try {
-          CalendarBridge.afterTranscribe(c, v, txtId, audioName, current, alive);
+          CalendarBridge.afterTranscribe(c, v, txtId, audioName, current, recordedMs, alive);
         } catch (Exception ignored) {
         }
       }

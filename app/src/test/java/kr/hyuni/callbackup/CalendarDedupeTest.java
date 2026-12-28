@@ -17,6 +17,9 @@ public class CalendarDedupeTest {
     // 한 글자는 포함 관계로 보지 않는다.
     assertFalse(CalendarDedupe.similar("밥", "밥 먹기"));
     assertTrue(CalendarDedupe.similar("밥", "밥"));
+    // 한자·가나 제목도 빈 문자열이 되지 않고 비교된다.
+    assertTrue(CalendarDedupe.similar("歯科予約", "歯科 予約"));
+    assertFalse(CalendarDedupe.similar("歯科", "銀行"));
   }
 
   @Test

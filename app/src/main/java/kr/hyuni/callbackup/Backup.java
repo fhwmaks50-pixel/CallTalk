@@ -1098,7 +1098,7 @@ public final class Backup extends Worker {
     if (partialResult(k, result, text)) return;
     // 새 녹음 원패스 정리(요약·맥락 교정·이름 추천 캐시). 실패해도 저장된 전사문은 그대로 둔다.
     try {
-      NewCallPipeline.afterTranscribe(v.c, v, drive, txt, f.getName(), text, () -> active() && v.allowed(f));
+      NewCallPipeline.afterTranscribe(v.c, v, drive, txt, f.getName(), text, f.lastModified(), () -> active() && v.allowed(f));
     } catch (Exception ignored) {
     }
     finishEngine(ledger, secrets, k, engine);
@@ -1229,7 +1229,7 @@ public final class Backup extends Worker {
     if (partialResult(k, result, text)) return;
     // 새 녹음 원패스 정리(요약·맥락 교정·이름 추천 캐시). 실패해도 저장된 전사문은 그대로 둔다.
     try {
-      NewCallPipeline.afterTranscribe(v.c, v, drive, txt, f.getName(), text, () -> active() && v.allowed(f));
+      NewCallPipeline.afterTranscribe(v.c, v, drive, txt, f.getName(), text, f.lastModified(), () -> active() && v.allowed(f));
     } catch (Exception ignored) {
     }
     finishGemini(ledger, secrets, k);

@@ -47,6 +47,33 @@ public class CalendarStoreDataTest {
     assertNotNull(CalendarStoreData.find(root, "", "통화 261229_1900.m4a"));
     assertNotNull(CalendarStoreData.find(root, "", "통화 261229_1900")); // 확장자 없는 이름도 매칭
     assertNull(CalendarStoreData.find(root, "other", "other.m4a"));
+    // 전사 id가 있으면 다른 전사 id로 같은 파일명을 잘못 잇지 않는다.
+    assertNull(CalendarStoreData.find(root, "other-txt", "통화 261229_1900.m4a"));
+  }
+
+  @Test
+  public void setStatusClearsEventIdWithZeroAndKeepsFirstSeenTime() throws Exception {
+    JSONObject root = CalendarStoreData.empty();
+    CalendarStoreData.putCall(root, "t:1", record("1", "a.m4a", "치과", "2026-12-30", "10:00", "suggested", 100));
+    CalendarStoreData.setStatus(root, "t:1", "registered", 55);
+    assertEquals(55, CalendarStoreData.calls(root).optJSONObject("t:1").getLong("eventId"));
+    assertEquals(100, CalendarStoreData.calls(root).optJSONObject("t:1").getLong("at"));
+    CalendarStoreData.setStatus(root, "t:1", "ignored", 0);
+    assertEquals(0, CalendarStoreData.calls(root).optJSONObject("t:1").getLong("eventId"));
+    assertEquals("ignored", CalendarStoreData.calls(root).optJSONObject("t:1").getString("status"));
+    assertNotNull(CalendarStoreData.calls(root).optJSONObject("t:1").opt("updatedAt"));
+    // 지웠다가 다시 확인 대기로 돌려도 최초 감지 시각은 그대로다.
+    CalendarStoreData.setStatus(root, "t:1", "suggested", 0);
+    assertEquals(100, CalendarStoreData.calls(root).optJSONObject("t:1").getLong("at"));
+  }
+
+  @Test
+  public void removeCallDropsTheRecord() throws Exception {
+    JSONObject root = CalendarStoreData.empty();
+    CalendarStoreData.putCall(root, "t:1", record("1", "a.m4a", "치과", "2026-12-30", "10:00", "registered", 100));
+    assertNotNull(CalendarStoreData.removeCall(root, "t:1"));
+    assertNull(CalendarStoreData.find(root, "1", ""));
+    assertNull(CalendarStoreData.removeCall(root, "t:1"));
   }
 
   @Test

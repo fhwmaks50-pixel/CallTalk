@@ -91,6 +91,40 @@ public class CalendarExtractTest {
   }
 
   @Test
+  public void ambiguousSpokenDateBeatsModelComputedDate() {
+    // 통화에서 "언젠가"라고 했는데 모델이 날짜를 지어내도 믿지 않는다.
+    String reply =
+        "{\"title\":\"술 한잔\",\"date\":\"2027-01-02\",\"dateText\":\"언젠가\",\"startTime\":\"20:00\",\"confidence\":\"high\",\"isStoreReservation\":false}";
+    CalendarEvent e = CalendarExtract.parse(reply, ANCHOR);
+    assertNotNull(e);
+    assertEquals("", e.date);
+    assertEquals(CalendarEvent.LOW, e.confidence);
+    // "모레 말고 내일" 처럼 정정한 표현도 날짜를 확정하지 않는다.
+    String corrected =
+        "{\"title\":\"만나기\",\"date\":\"2026-12-31\",\"dateText\":\"모레 말고 내일\",\"startTime\":\"19:00\",\"confidence\":\"high\",\"isStoreReservation\":false}";
+    CalendarEvent c = CalendarExtract.parse(corrected, ANCHOR);
+    assertEquals("", c.date);
+    assertEquals(CalendarEvent.LOW, c.confidence);
+  }
+
+  @Test
+  public void brokenOuterJsonIsNotSalvagedFromInnerObject() {
+    // 첫 구조가 깨져 있으면 그 안의 멀쩡한 객체를 주워 자동 등록하지 않는다.
+    String broken =
+        "{\"events\": [{\"title\":\"치과\",\"date\":\"2026-12-30\",\"startTime\":\"10:00\",\"confidence\":\"high\",\"isStoreReservation\":false}";
+    assertNull(CalendarExtract.parse(broken, ANCHOR));
+  }
+
+  @Test
+  public void recordedTimestampIsAnchorWhenFileNameHasNoDate() {
+    LocalDate day = LocalDate.of(2026, 12, 20);
+    long ms = day.atTime(15, 0).atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli();
+    assertEquals(day, CalendarExtract.anchorOf("녹음_파일.m4a", ms));
+    // 파일 이름에 날짜가 있으면 파일 이름 날짜가 우선한다.
+    assertEquals(LocalDate.of(2026, 12, 29), CalendarExtract.anchorOf("통화녹음 261229_193000.m4a", ms));
+  }
+
+  @Test
   public void noEventRepliesReturnNull() {
     assertNull(CalendarExtract.parse("{\"title\":\"\",\"date\":\"\"}", ANCHOR));
     assertNull(CalendarExtract.parse("{\"title\":\"\",\"date\":\"\",\"dateText\":\"\"}", ANCHOR));

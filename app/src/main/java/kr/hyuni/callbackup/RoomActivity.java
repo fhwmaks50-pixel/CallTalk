@@ -478,6 +478,8 @@ public final class RoomActivity extends ChatBase {
                     }
                   }
                   checkContextPending();
+                  // 전사본을 불러오는 동안 약속 후보가 생겼으면 열려 있는 브리핑 탭을 바로 맞춘다.
+                  if (roomTab == 1) renderBriefing();
                 });
             if (!local) attachDrive(connected);
           } catch (Exception e) {
@@ -1096,7 +1098,9 @@ public final class RoomActivity extends ChatBase {
 
   void addCalendarCard() {
     if (briefingContent == null) return;
-    CalendarStore.Record rec = CalendarStore.find(this, id, calendarAudioName());
+    Vault cv = new Vault(this);
+    CalendarStore.Record rec =
+        CalendarStore.find(this, id, calendarAudioName(), cv.owner());
     if (rec == null || rec.event == null) return;
     if (CalendarStoreData.STATUS_IGNORED.equals(rec.status)) return;
     final CalendarStore.Record record = rec;
@@ -1145,6 +1149,12 @@ public final class RoomActivity extends ChatBase {
       TextView view = briefChip("등록됨 · 보기", true, () -> openCalendarEvent(eventId));
       view.setContentDescription("캘린더에서 등록된 약속 보기");
       row.addView(view, new LinearLayout.LayoutParams(0, -2, 1));
+      // 알림이 차단됐거나 알림을 지웠어도 앱 안에서 바로 되돌릴 수 있게 삭제 버튼을 둔다.
+      TextView undo = briefChip("삭제", false, () -> undoCalendarFromCard(record));
+      undo.setContentDescription("캘린더에서 이 약속 삭제하고 되돌리기");
+      LinearLayout.LayoutParams ulp = new LinearLayout.LayoutParams(0, -2, 1);
+      ulp.leftMargin = dp(6);
+      row.addView(undo, ulp);
       LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
       rlp.topMargin = dp(10);
       card.addView(row, rlp);
@@ -1169,8 +1179,7 @@ public final class RoomActivity extends ChatBase {
     if (!CalendarBridge.canWrite(this)) {
       pendingCalendarKey = rec.key;
       try {
-        startActivityForResult(
-            CalendarBridge.insertIntent(rec.event, SettingsStore.calendarReminderMin(v.p)), CAL_INSERT);
+        startActivityForResult(CalendarBridge.insertIntent(rec.event), CAL_INSERT);
       } catch (Exception e) {
         toast("캘린더 앱을 열 수 없어요 · 캘린더 권한을 허용해 주세요");
       }
@@ -1179,6 +1188,10 @@ public final class RoomActivity extends ChatBase {
     CalendarBridge.Outcome out = CalendarBridge.registerNow(this, v, rec);
     if (out == null) {
       toast("캘린더에 등록하지 못했어요 · 캘린더 권한과 대상 캘린더를 확인해 주세요");
+      return;
+    }
+    if (CalendarBridge.ERR.equals(out.status)) {
+      toast("캘린더를 확인하지 못했어요 · 잠시 뒤 다시 시도해 주세요");
       return;
     }
     if (CalendarStoreData.STATUS_REGISTERED.equals(out.status)) {
@@ -1193,6 +1206,13 @@ public final class RoomActivity extends ChatBase {
   void ignoreCalendarCandidate(CalendarStore.Record rec) {
     CalendarBridge.ignore(this, rec.key);
     toast("이 통화의 약속 제안을 무시했어요 · 다시 제안하지 않아요");
+    if (roomTab == 1) renderBriefing();
+  }
+
+  void undoCalendarFromCard(CalendarStore.Record rec) {
+    boolean ok = CalendarBridge.undoRegistration(this, rec.key);
+    if (ok) toast("캘린더에서 삭제했어요 · 캘린더 앱에서 확인해 보세요");
+    else toast("삭제하지 못했어요 · 캘린더 권한을 확인해 주세요");
     if (roomTab == 1) renderBriefing();
   }
 

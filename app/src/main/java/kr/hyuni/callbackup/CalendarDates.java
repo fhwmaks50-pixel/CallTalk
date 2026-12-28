@@ -10,7 +10,7 @@ import java.util.regex.*;
 // 날짜가 없거나 "언젠가", "다음에"처럼 모호하면 null을 돌려준다(등록·자동 등록 금지).
 final class CalendarDates {
   static final Pattern ISO = Pattern.compile("^(\\d{4})[-./](\\d{1,2})[-./](\\d{1,2})$");
-  static final Pattern MD = Pattern.compile("^(\\d{1,2})\\s*월\\s*(\\d{1,2})\\s*일(?:\\s*(?:[월화수목금토일]요일))?$");
+  static final Pattern MD = Pattern.compile("^(\\d{1,2})\\s*월\\s*(\\d{1,2})\\s*일(?:\\s*([월화수목금토일])요일)?$");
   static final Pattern MD_SLASH = Pattern.compile("^(\\d{1,2})[/.](\\d{1,2})$");
   static final Pattern WEEKDAY =
       Pattern.compile(
@@ -18,11 +18,22 @@ final class CalendarDates {
   static final Pattern DAYS_AFTER = Pattern.compile("^(\\d{1,3})\\s*일\\s*(?:후|뒤|이후)$");
   static final Pattern DAYS_BEFORE = Pattern.compile("^(\\d{1,3})\\s*일\\s*(?:전|이전)$");
   static final String[] WEEK = {"월", "화", "수", "목", "금", "토", "일"};
+  // 모호하거나 정정·복수 날짜를 말하는 표현. 이게 섞이면 날짜를 확정하지 않는다.
   static final String[] AMBIGUOUS = {
-    "언젠가", "언제", "나중에", "나중", "다음에", "조만간", "가까운", "이따가", "이따", "훗날", "주말쯤", "쯤"
+    "언젠가", "언제", "나중에", "나중", "다음에", "조만간", "가까운", "이따가", "이따", "훗날", "주말쯤", "쯤",
+    "말고", "아니", "이나"
   };
 
   private CalendarDates() {}
+
+  // "언젠가", "모레 말고 내일" 처럼 날짜를 하나로 정할 수 없는 표현인지.
+  static boolean isAmbiguous(String text) {
+    if (text == null) return false;
+    String s = text.replace("\ufeff", "").replaceAll("\\s+", "").trim();
+    if (s.isEmpty()) return false;
+    for (String a : AMBIGUOUS) if (s.contains(a)) return true;
+    return false;
+  }
 
   // "2026-12-30" / "2026.12.30" / "2026/12/30" → LocalDate. 없거나 형식이 틀리면 null.
   static LocalDate parseIso(String text) {
@@ -63,7 +74,11 @@ final class CalendarDates {
 
     // 월·일 절대 표현(연도가 없으면 기준 연도, 반년 넘게 지난 날짜는 내년으로 본다).
     Matcher md = MD.matcher(s);
-    if (!md.matches()) md = MD_SLASH.matcher(s);
+    boolean slash = false;
+    if (!md.matches()) {
+      md = MD_SLASH.matcher(s);
+      slash = true;
+    }
     if (md.matches()) {
       int month = Integer.parseInt(md.group(1)), day = Integer.parseInt(md.group(2));
       if (month < 1 || month > 12 || day < 1 || day > 31) return null;
@@ -81,6 +96,9 @@ final class CalendarDates {
           return null;
         }
       }
+      // "1월 5일 월요일"처럼 요일까지 말했는데 계산한 날짜의 요일과 다르면 확인 대상(모호)으로 둔다.
+      if (!slash && md.groupCount() >= 3 && md.group(3) != null && !md.group(3).equals(weekdayName(d)))
+        return null;
       return d;
     }
 

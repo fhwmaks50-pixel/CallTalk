@@ -44,12 +44,38 @@ final class CalendarPolicy {
 
   // none / confirm / auto
   static String decide(CalendarEvent e, String mode, boolean excludeStore, LocalDate anchor) {
+    return decide(e, mode, excludeStore, anchor, 0L);
+  }
+
+  // nowMs > 0 이면 실제 현재 시각도 본다(오늘 이미 지나간 시각은 자동 등록하지 않고 확인으로).
+  static String decide(CalendarEvent e, String mode, boolean excludeStore, LocalDate anchor, long nowMs) {
     if (!skipReason(e, mode, excludeStore, anchor).isEmpty()) return ACT_NONE;
     String m = CalendarSettings.normalizeMode(mode);
     if (CalendarSettings.MODE_CONFIRM.equals(m)) return ACT_CONFIRM;
     if (!e.isHigh()) return ACT_CONFIRM; // medium → 자동 등록 대신 확인
+    // 가게·예약 여부가 응답에 없어 판단하지 못했으면 제외 토글이 켜진 동안은 자동 등록하지 않는다.
+    if (excludeStore && !e.storeKnown) return ACT_CONFIRM;
     if (!e.hasTime()) return ACT_CONFIRM; // 시간 불확실 → 확인
+    if (nowMs > 0) {
+      long start = timedStartMillis(e);
+      if (start > 0 && start <= nowMs) return ACT_CONFIRM; // 이미 지난 시각 → 확인
+    }
     return ACT_AUTO;
+  }
+
+  // 시간이 있는 약속의 절대 시작 시각(ms). 시간대는 기기 기본.
+  static long timedStartMillis(CalendarEvent e) {
+    if (e == null) return 0;
+    LocalDate d = e.parsedDate();
+    if (d == null || e.startTime == null) return 0;
+    try {
+      return d.atTime(java.time.LocalTime.parse(e.startTime))
+          .atZone(java.time.ZoneId.systemDefault())
+          .toInstant()
+          .toEpochMilli();
+    } catch (Exception ex) {
+      return 0;
+    }
   }
 
   // 권한 상태에 따른 실행 계획. canWrite=false 면 자동 등록 대신 확인/편집 화면으로 폴백.

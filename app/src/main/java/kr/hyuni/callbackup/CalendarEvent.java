@@ -8,15 +8,20 @@ import org.json.JSONObject;
 // 통화에서 뽑은 약속 후보 한 건(v1.2.6). 순수 자바 모델이라 단위 테스트로 바로 검증한다.
 // {title, date(YYYY-MM-DD), startTime(HH:MM or null), durationMin(기본 60), location, memo,
 //  confidence(high|medium|low), isStoreReservation(bool)}
+// storeKnown=false 는 AI 응답에 isStoreReservation 이 없거나 불리언이 아니어서
+// 가게 예약인지 아닌지 판단하지 못한 경우다(제외 토글이 켜져 있으면 자동 등록하지 않는다).
 final class CalendarEvent {
   static final String HIGH = "high", MEDIUM = "medium", LOW = "low";
   static final int DEFAULT_DURATION_MIN = 60;
   static final String DEFAULT_TITLE = "약속";
-  static final Pattern CLOCK = Pattern.compile("^(\\d{1,2}):(\\d{2})(?::\\d{2})?$");
+  // HH:MM 또는 HH:MM:SS(초는 00~59만 허용).
+  static final Pattern CLOCK = Pattern.compile("^(\\d{1,2}):(\\d{2})(?::(\\d{2}))?$");
+  static final Pattern TITLE_JUNK = Pattern.compile("[\\s\\p{Punct}·~'\"“”‘’?!.,]");
 
   final String title, date, startTime, location, memo, confidence;
   final int durationMin;
   final boolean isStoreReservation;
+  final boolean storeKnown;
 
   CalendarEvent(
       String title,
@@ -27,6 +32,19 @@ final class CalendarEvent {
       String memo,
       String confidence,
       boolean isStoreReservation) {
+    this(title, date, startTime, durationMin, location, memo, confidence, isStoreReservation, true);
+  }
+
+  CalendarEvent(
+      String title,
+      String date,
+      String startTime,
+      int durationMin,
+      String location,
+      String memo,
+      String confidence,
+      boolean isStoreReservation,
+      boolean storeKnown) {
     this.title = title == null ? "" : title.trim();
     this.date = date == null ? "" : date.trim();
     this.startTime = normalizeClock(startTime);
@@ -35,6 +53,7 @@ final class CalendarEvent {
     this.memo = memo == null ? "" : memo.trim();
     this.confidence = normalizeConfidence(confidence);
     this.isStoreReservation = isStoreReservation;
+    this.storeKnown = storeKnown;
   }
 
   static int normalizeDuration(int min) {
@@ -59,6 +78,7 @@ final class CalendarEvent {
     if (!m.matches()) return null;
     int h = Integer.parseInt(m.group(1)), min = Integer.parseInt(m.group(2));
     if (h < 0 || h > 23 || min < 0 || min > 59) return null;
+    if (m.group(3) != null && Integer.parseInt(m.group(3)) > 59) return null;
     return String.format(Locale.ROOT, "%02d:%02d", h, min);
   }
 
@@ -78,11 +98,10 @@ final class CalendarEvent {
         duration = Integer.parseInt(text(o, "durationMin"));
     } catch (Exception ignored) {
     }
-    boolean store = false;
-    try {
-      store = o.optBoolean("isStoreReservation", false);
-    } catch (Exception ignored) {
-    }
+    // 예약 여부는 명시적인 true/false 가 있을 때만 확정한다. 없으면 '판단 불가'.
+    Object rawStore = o.opt("isStoreReservation");
+    boolean storeKnown = o.has("storeKnown") ? o.optBoolean("storeKnown", false) : rawStore instanceof Boolean;
+    boolean store = storeKnown && Boolean.TRUE.equals(rawStore);
     return new CalendarEvent(
         title,
         rawDate,
@@ -91,7 +110,8 @@ final class CalendarEvent {
         text(o, "location"),
         text(o, "memo"),
         text(o, "confidence"),
-        store);
+        store,
+        storeKnown);
   }
 
   private static String text(JSONObject o, String key) {
@@ -112,7 +132,8 @@ final class CalendarEvent {
           .put("location", location)
           .put("memo", memo)
           .put("confidence", confidence)
-          .put("isStoreReservation", isStoreReservation);
+          .put("isStoreReservation", isStoreReservation)
+          .put("storeKnown", storeKnown);
     } catch (Exception e) {
       return new JSONObject();
     }
@@ -135,11 +156,10 @@ final class CalendarEvent {
     return HIGH.equals(confidence);
   }
 
-  // 중복 비교용 제목: 소문자, 공백·문장부호 제거.
+  // 중복 비교용 제목: 소문자, 공백·문장부호 제거(한글·영문·숫자·한자·가나 등 모든 문자 보존).
   static String normalizeTitle(String s) {
     if (s == null) return "";
-    String n = s.toLowerCase(Locale.ROOT).replaceAll("[\\s\\p{Punct}·~'\"“”‘’?!.,]", "");
-    return n.replaceAll("[^0-9a-z가-힣]", "");
+    return TITLE_JUNK.matcher(s.toLowerCase(Locale.ROOT)).replaceAll("");
   }
 
   String normalizedTitle() {
@@ -169,10 +189,10 @@ final class CalendarEvent {
   }
 
   CalendarEvent withConfidence(String c) {
-    return new CalendarEvent(title, date, startTime, durationMin, location, memo, c, isStoreReservation);
+    return new CalendarEvent(title, date, startTime, durationMin, location, memo, c, isStoreReservation, storeKnown);
   }
 
   CalendarEvent withDate(String isoDate) {
-    return new CalendarEvent(title, isoDate, startTime, durationMin, location, memo, confidence, isStoreReservation);
+    return new CalendarEvent(title, isoDate, startTime, durationMin, location, memo, confidence, isStoreReservation, storeKnown);
   }
 }

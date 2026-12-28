@@ -91,6 +91,20 @@ public class CalendarDatesTest {
   }
 
   @Test
+  public void correctionsAndMultipleDatesAreAmbiguous() {
+    assertTrue(CalendarDates.isAmbiguous("언젠가"));
+    assertTrue(CalendarDates.isAmbiguous("모레 말고 내일"));
+    assertFalse(CalendarDates.isAmbiguous("내일"));
+    assertFalse(CalendarDates.isAmbiguous(""));
+    assertNull(CalendarDates.resolve("모레 말고 내일", TUE));
+    assertNull(CalendarDates.resolve("내일 말고 오늘", TUE));
+    assertNull(CalendarDates.resolve("내일이나 모레", TUE));
+    // 월·일과 요일이 서로 맞지 않으면 확정하지 않는다(2027-01-05는 화요일).
+    assertNull(CalendarDates.resolve("1월 5일 월요일", TUE));
+    assertEquals(LocalDate.of(2027, 1, 5), CalendarDates.resolve("1월 5일 화요일", TUE));
+  }
+
+  @Test
   public void koreanFormatting() {
     assertEquals("12월 30일 (수)", CalendarDates.formatKorean(LocalDate.of(2026, 12, 30), TUE));
     assertEquals("2027년 1월 4일 (월)", CalendarDates.formatKorean(LocalDate.of(2027, 1, 4), TUE));

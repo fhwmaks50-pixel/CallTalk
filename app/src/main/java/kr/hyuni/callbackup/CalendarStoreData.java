@@ -82,12 +82,25 @@ final class CalendarStoreData {
     return record;
   }
 
+  // 한도에 닿으면 완료·무시된 오래된 기록부터 정리하고, 확인 대기(suggested)는 최대한 남긴다.
   private static void trimCalls(JSONObject calls) {
     try {
       List<String> keys = new ArrayList<>();
       Iterator<String> it = calls.keys();
       while (it.hasNext()) keys.add(it.next());
-      keys.sort(Comparator.comparingLong(k -> calls.optJSONObject(k) == null ? 0 : calls.optJSONObject(k).optLong("at", 0)));
+      Comparator<String> order =
+          new Comparator<String>() {
+            public int compare(String a, String b) {
+              JSONObject ra = calls.optJSONObject(a), rb = calls.optJSONObject(b);
+              int sa = ra != null && STATUS_SUGGESTED.equals(ra.optString("status", "")) ? 1 : 0;
+              int sb = rb != null && STATUS_SUGGESTED.equals(rb.optString("status", "")) ? 1 : 0;
+              if (sa != sb) return sa - sb;
+              long ta = ra == null ? 0 : ra.optLong("at", 0);
+              long tb = rb == null ? 0 : rb.optLong("at", 0);
+              return Long.compare(ta, tb);
+            }
+          };
+      keys.sort(order);
       for (int i = 0; i < keys.size() / 4; i++) calls.remove(keys.get(i));
     } catch (Exception ignored) {
     }
@@ -111,15 +124,25 @@ final class CalendarStoreData {
       String k = it.next();
       JSONObject rec = calls.optJSONObject(k);
       if (rec == null) continue;
-      if (!txt.isEmpty() && txt.equals(rec.optString("txt", ""))) return k;
-      if (!audio.isEmpty()) {
-        String a = rec.optString("audio", "");
-        if (!a.isEmpty()
-            && (a.equalsIgnoreCase(audio) || CalendarStoreData.stem(a).equalsIgnoreCase(CalendarStoreData.stem(audio))))
-          return k;
+      // 전사 id가 있으면 그것만으로 찾는다(다른 통화를 파일명만으로 잘못 잇지 않게).
+      if (!txt.isEmpty()) {
+        if (txt.equals(rec.optString("txt", ""))) return k;
+        continue;
       }
+      String a = rec.optString("audio", "");
+      if (!a.isEmpty()
+          && (a.equalsIgnoreCase(audio) || CalendarStoreData.stem(a).equalsIgnoreCase(CalendarStoreData.stem(audio))))
+        return k;
     }
     return "";
+  }
+
+  static JSONObject removeCall(JSONObject root, String key) {
+    JSONObject calls = calls(root);
+    if (key == null || key.isEmpty() || !calls.has(key)) return null;
+    JSONObject removed = calls.optJSONObject(key);
+    calls.remove(key);
+    return removed;
   }
 
   static String stem(String name) {
@@ -134,8 +157,10 @@ final class CalendarStoreData {
     if (rec == null) return null;
     try {
       rec.put("status", status);
-      if (eventId > 0) rec.put("eventId", eventId);
-      rec.put("at", System.currentTimeMillis());
+      // 0 이면 이전 식별자를 지운다(외부 캘린더에서 등록한 경우 등).
+      rec.put("eventId", Math.max(0, eventId));
+      // 최초 감지 시각(at)은 그대로 두고, 마지막 상태 변경 시각을 따로 남긴다.
+      rec.put("updatedAt", System.currentTimeMillis());
     } catch (Exception ignored) {
     }
     return rec;

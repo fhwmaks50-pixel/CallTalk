@@ -185,6 +185,11 @@ final class CallDelete {
       TempUpgradePolicy.clear(new Vault(c).p, txtId);
     } catch (Exception ignored) {
     }
+    try {
+      // v1.2.6: 삭제한 통화에서 뽑은 약속 후보·알림도 함께 정리한다(캘린더에 이미 등록한 일정은 유지).
+      CalendarBridge.removeCall(c, txtId, "");
+    } catch (Exception ignored) {
+    }
     return any;
   }
 

@@ -76,6 +76,34 @@ public class CalendarPolicyTest {
   }
 
   @Test
+  public void unknownStoreFlagNeverAutoRegistersWhileExcludeIsOn() {
+    // isStoreReservation 이 없거나 불리언이 아니면 '판단 불가' — 제외 토글이 켜져 있으면 자동 등록하지 않는다.
+    CalendarEvent unknown =
+        new CalendarEvent("치과 예약", "2026-12-30", "19:00", 60, "", "", CalendarEvent.HIGH, false, false);
+    assertFalse(unknown.storeKnown);
+    assertEquals(CalendarPolicy.ACT_CONFIRM, CalendarPolicy.decide(unknown, "auto", true, ANCHOR, 0L));
+    // 제외 토글을 끄면 개인 약속과 똑같이 다룬다.
+    assertEquals(CalendarPolicy.ACT_AUTO, CalendarPolicy.decide(unknown, "auto", false, ANCHOR, 0L));
+    // 명시적으로 false(개인 약속)면 자동 등록된다.
+    CalendarEvent personal =
+        new CalendarEvent("치과 예약", "2026-12-30", "19:00", 60, "", "", CalendarEvent.HIGH, false, true);
+    assertEquals(CalendarPolicy.ACT_AUTO, CalendarPolicy.decide(personal, "auto", true, ANCHOR, 0L));
+  }
+
+  @Test
+  public void alreadyPassedTimeTodayIsOnlyConfirmedNotAuto() {
+    CalendarEvent today = e("2026-12-29", "15:00", CalendarEvent.HIGH, false);
+    ZoneId z = ZoneId.systemDefault();
+    long now = LocalDateTime.of(2026, 12, 29, 20, 0).atZone(z).toInstant().toEpochMilli();
+    assertEquals(CalendarPolicy.ACT_CONFIRM, CalendarPolicy.decide(today, "auto", true, ANCHOR, now));
+    long morning = LocalDateTime.of(2026, 12, 29, 9, 0).atZone(z).toInstant().toEpochMilli();
+    assertEquals(CalendarPolicy.ACT_AUTO, CalendarPolicy.decide(today, "auto", true, ANCHOR, morning));
+    // 내일 약속은 현재 시각과 상관없이 자동.
+    CalendarEvent tomorrow = e("2026-12-30", "19:00", CalendarEvent.HIGH, false);
+    assertEquals(CalendarPolicy.ACT_AUTO, CalendarPolicy.decide(tomorrow, "auto", true, ANCHOR, now));
+  }
+
+  @Test
   public void duplicateWindowIsSixtyMinutesOrSameDayForAllDay() {
     ZoneId z = ZoneId.systemDefault();
     long t0 = LocalDateTime.of(2026, 12, 30, 19, 0).atZone(z).toInstant().toEpochMilli();

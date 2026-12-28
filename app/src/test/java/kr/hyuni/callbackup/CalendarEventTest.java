@@ -20,6 +20,8 @@ public class CalendarEventTest {
     assertEquals("19:00", CalendarEvent.normalizeClock("19:00:00"));
     assertNull(CalendarEvent.normalizeClock("25:00"));
     assertNull(CalendarEvent.normalizeClock("9:60"));
+    assertNull(CalendarEvent.normalizeClock("19:30:99"));
+    assertEquals("19:30", CalendarEvent.normalizeClock("19:30:45"));
     assertNull(CalendarEvent.normalizeClock("오후 7시"));
     assertNull(CalendarEvent.normalizeClock(""));
     assertNull(CalendarEvent.normalizeClock("null"));
@@ -89,6 +91,31 @@ public class CalendarEventTest {
   }
 
   @Test
+  public void storeFlagMissingOrWrongTypeIsUnknown() throws Exception {
+    CalendarEvent missing = CalendarEvent.fromJson(new JSONObject().put("title", "예약").put("date", "2026-12-30"));
+    assertFalse(missing.isStoreReservation);
+    assertFalse(missing.storeKnown);
+    CalendarEvent wrongType =
+        CalendarEvent.fromJson(
+            new JSONObject().put("title", "예약").put("date", "2026-12-30").put("isStoreReservation", "yes"));
+    assertFalse(wrongType.isStoreReservation);
+    assertFalse(wrongType.storeKnown);
+    CalendarEvent personal =
+        CalendarEvent.fromJson(
+            new JSONObject().put("title", "예약").put("date", "2026-12-30").put("isStoreReservation", false));
+    assertTrue(personal.storeKnown);
+    assertFalse(personal.isStoreReservation);
+    CalendarEvent store =
+        CalendarEvent.fromJson(
+            new JSONObject().put("title", "예약").put("date", "2026-12-30").put("isStoreReservation", true));
+    assertTrue(store.storeKnown);
+    assertTrue(store.isStoreReservation);
+    // JSON 왕복에서도 판단 불가 상태가 유지된다.
+    CalendarEvent back = CalendarEvent.fromJson(new JSONObject(missing.toJson().toString()));
+    assertFalse(back.storeKnown);
+  }
+
+  @Test
   public void jsonRoundTrip() throws Exception {
     CalendarEvent e =
         new CalendarEvent("저녁 약속", "2026-12-30", "19:00", 90, "강남역", "조금 늦을 수 있음", "high", false);
@@ -108,6 +135,9 @@ public class CalendarEventTest {
     assertEquals("치과예약", CalendarEvent.normalizeTitle("치과 예약!"));
     assertEquals("저녁약속", CalendarEvent.normalizeTitle(" 저녁  약속 "));
     assertEquals(CalendarEvent.normalizeTitle("저녁 약속"), CalendarEvent.normalizeTitle("저녁약속"));
+    // 한자·가나 등 다른 문자도 지워지지 않는다.
+    assertEquals("歯科予約", CalendarEvent.normalizeTitle("歯科 予約"));
+    assertEquals("晚餐約束", CalendarEvent.normalizeTitle("晚餐約束"));
     CalendarEvent a = event("저녁 약속", "2026-12-30", "19:00", "high", false);
     CalendarEvent b = event("저녁약속!", "2026-12-30", "19:00", "medium", false);
     CalendarEvent c = event("저녁 약속", "2026-12-30", "20:00", "high", false);

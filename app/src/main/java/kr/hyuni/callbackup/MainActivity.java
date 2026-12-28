@@ -592,6 +592,7 @@ public final class MainActivity extends Activity {
     status.setPadding(0, dp(10), 0, dp(2));
     if (!canRead || !canWrite) btn(card, "캘린더 권한 허용", true, this::requestCalendarPermission);
     hint(card, CalendarBridge.lastDetected(this));
+    hint(card, calendarReadinessNote());
 
     addSwitchRow(
         card,
@@ -612,6 +613,15 @@ public final class MainActivity extends Activity {
         CalendarSettings.reminderLabel(SettingsStore.calendarReminderMin(p)),
         this::calendarReminderSheet);
     btn(card, "1시간 뒤 테스트 일정 등록해 보기", false, this::calendarTestInsert);
+  }
+
+  // 캘린더 권한과 별개로 약속 분석이 실제로 돌 수 있는 상태인지 한 줄로 알려 준다.
+  String calendarReadinessNote() {
+    if (locked()) return "지금은 로컬 전용 모드라 약속 분석을 하지 않아요 · Google Drive를 연결하면 켜져요";
+    String engine = CallerNameSuggester.pickEngine(v);
+    if (engine.isEmpty() || !AiKeys.ready(v, engine))
+      return "약속 분석 준비: AI 대화 정리 엔진(키·사용 켜기)이 준비돼야 약속을 찾아요";
+    return "약속 분석 준비: " + EngineSettings.name(engine) + "로 통화에서 약속을 찾아요";
   }
 
   void setCalendarMode(String mode) {
@@ -1052,6 +1062,8 @@ public final class MainActivity extends Activity {
                         SummaryBackfill.schedule(v);
                         FastLoad.schedule(v);
                         PendingSync.cancel(this);
+                        // 다른 계정의 약속 후보·알림이 남지 않게 비운다.
+                        CalendarBridge.clearAll(this);
                         p.edit()
                             .remove("geminiAt")
                             .remove("enabled")
