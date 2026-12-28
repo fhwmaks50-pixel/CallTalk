@@ -161,15 +161,22 @@ final class ContextPending {
   // 제안 원문에는 보통 "[00:07] 나: 따리 누를게?"처럼 대화 줄의 시각 표기가 앞에 붙어 있다.
   // [MM:SS] 또는 [HH:MM:SS]를 밀리초로 읽고, 표기가 없으면 -1.
   static final Pattern TIMESTAMP = Pattern.compile("\\[(\\d{1,5}):([0-5]\\d)(?::([0-5]\\d))?\\]");
+  // 미리듣기 구간: 제안 시각 2초 앞부터 시작해 10초 동안만 재생하고 자동으로 멈춘다.
+  static final long PREVIEW_LEAD_MS = 2000L;
+  static final long PREVIEW_LENGTH_MS = 10000L;
 
   static long timestampMs(String text) {
     if (text == null || text.isEmpty()) return -1;
     Matcher m = TIMESTAMP.matcher(text);
     if (!m.find()) return -1;
-    long a = Long.parseLong(m.group(1));
-    long b = Long.parseLong(m.group(2));
-    if (m.group(3) != null) return (a * 3600 + b * 60 + Long.parseLong(m.group(3))) * 1000L;
-    return (a * 60 + b) * 1000L;
+    return stampMs(m.group(1), m.group(2), m.group(3));
+  }
+
+  // TIMESTAMP 그룹(1=분/시, 2=초, 3=있으면 초·1은 시)을 밀리초로 바꾼다.
+  static long stampMs(String a, String b, String c) {
+    long first = Long.parseLong(a), second = Long.parseLong(b);
+    if (c != null) return (first * 3600 + second * 60 + Long.parseLong(c)) * 1000L;
+    return (first * 60 + second) * 1000L;
   }
 
   // 원문(before)의 시각. before에 시각이 없거나 못 찾으면 after에서 찾는다. 둘 다 없으면 -1.
@@ -178,15 +185,76 @@ final class ContextPending {
     return ms >= 0 ? ms : timestampMs(after);
   }
 
-  // 미리듣기 시작 위치: 제안 시각의 1초 앞. 시각 표기가 없으면 -1(버튼 숨김).
-  static long previewStartMs(String before, String after) {
-    long ms = timestampMs(before, after);
-    return ms < 0 ? -1 : Math.max(0, ms - 1000);
+  // 비교용 문자열: 공백(줄임·늘림, 전각 공백, BOM)을 모두 지워 "샘플 식당"과 "샘플식당"을 같게 본다.
+  static String squash(String text) {
+    if (text == null) return "";
+    StringBuilder out = new StringBuilder(text.length());
+    for (int i = 0; i < text.length(); i++) {
+      char c = text.charAt(i);
+      if (c == '\ufeff' || c == '\u00a0' || Character.isWhitespace(c)) continue;
+      out.append(c);
+    }
+    return out.toString();
   }
 
-  // 미리듣기 버튼 문구("▶ 00:07 듣기"). 시각 표기가 없으면 null.
-  static String previewButtonText(String before, String after) {
+  // 전사문 본문(doc.raw)에서 needle(before)이 들어 있는 대화 줄을 찾아 그 줄 앞머리의 시각(ms)을 돌려준다.
+  // 대화 줄은 "[MM:SS] 화자: 본문" 또는 "[HH:MM:SS] 화자: 본문" 꼴이고, 헤더(요약 등)의 줄은 보지 않는다.
+  // 공백 차이는 무시한다. 같은 구절이 여러 줄에 있으면 본문에서 먼저 맞는 줄을 쓴다. 찾지 못하면 -1.
+  static long rawTimestampMs(String raw, String needle) {
+    if (raw == null || raw.isEmpty()) return -1;
+    String key = squash(needle);
+    if (key.isEmpty()) return -1;
+    int from = Transcript.headerEnd(raw);
+    if (from < 0) from = 0;
+    long lineHit = -1;
+    Matcher m = Transcript.RAW_LINE.matcher(raw);
+    while (m.find()) {
+      if (m.start() < from) continue;
+      String text = raw.substring(m.start(), m.end());
+      if (text.startsWith("\ufeff")) text = text.substring(1);
+      text = text.trim();
+      Matcher stamp = TIMESTAMP.matcher(text);
+      if (!stamp.find() || stamp.start() != 0) continue;
+      long ms = stampMs(stamp.group(1), stamp.group(2), stamp.group(3));
+      String rest = text.substring(stamp.end()).trim();
+      // 화자 라벨("나: ", "상대: ")을 뗀 본문에서 먼저 찾고, 그래도 없으면 라벨까지 포함해 찾는다.
+      Matcher who = Transcript.WHO.matcher(rest);
+      String body = who.matches() ? who.group(2) : rest;
+      if (squash(body).contains(key)) return ms;
+      if (lineHit < 0 && squash(rest).contains(key)) lineHit = ms;
+    }
+    return lineHit;
+  }
+
+  // 제안 시각: before/after에 시각 표기가 있으면 그것을, 없으면 전사문 본문에서 before가 나온 줄의 시각을 쓴다.
+  static long previewTimestampMs(String before, String after, String raw) {
     long ms = timestampMs(before, after);
+    if (ms >= 0) return ms;
+    return rawTimestampMs(raw, before);
+  }
+
+  // 미리듣기 구간 시작: 제안 시각의 2초 앞(0 미만은 0). 시각을 못 찾으면 -1(버튼 숨김).
+  static long previewStartMs(String before, String after, String raw) {
+    long ms = previewTimestampMs(before, after, raw);
+    return ms < 0 ? -1 : Math.max(0, ms - PREVIEW_LEAD_MS);
+  }
+
+  static long previewStartMs(String before, String after) {
+    return previewStartMs(before, after, null);
+  }
+
+  // 미리듣기 구간 끝(시작 + 10초). 시작을 모르면 -1.
+  static long previewEndMs(long startMs) {
+    return startMs < 0 ? -1 : startMs + PREVIEW_LENGTH_MS;
+  }
+
+  // 미리듣기 버튼 문구("▶ 00:07 듣기"). 시각을 못 찾으면 null.
+  static String previewButtonText(String before, String after, String raw) {
+    long ms = previewTimestampMs(before, after, raw);
     return ms < 0 ? null : "▶ " + Transcript.clock(ms) + " 듣기";
+  }
+
+  static String previewButtonText(String before, String after) {
+    return previewButtonText(before, after, null);
   }
 }

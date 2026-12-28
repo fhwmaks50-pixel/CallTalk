@@ -44,8 +44,9 @@ public final class RoomActivity extends ChatBase {
   RoomBackgrounds backgrounds;
   SeekBar seek;
   MediaPlayer player;
-  // AI 정리 제안 미리듣기 시작 위치(ms) · 상단 바 '교정 제안 N' 다시 열기 버튼
-  long previewStart = -1;
+  // AI 정리 제안 미리듣기 구간(ms) · 상단 바 '교정 제안 N' 다시 열기 버튼
+  // ▶ 듣기를 누르면 제안 시각 2초 앞(previewStart)부터 10초 뒤(previewEnd)에 자동으로 멈춘다.
+  long previewStart = -1, previewEnd = -1;
   LinearLayout contextBarButton;
   TextView contextBarLabel;
   final Handler handler = new Handler(Looper.getMainLooper());
@@ -330,6 +331,9 @@ public final class RoomActivity extends ChatBase {
           public void onStopTrackingTouch(SeekBar s) {
             drag = false;
             pending = -1;
+            // 다른 위치로 옮기면 미리듣기 10초 자동 정지 구간은 해제한다.
+            previewStart = -1;
+            previewEnd = -1;
             if (ready) player.seekTo(s.getProgress(), MediaPlayer.SEEK_CLOSEST);
           }
         });
@@ -502,6 +506,8 @@ public final class RoomActivity extends ChatBase {
   @Override
   protected void onPause() {
     super.onPause();
+    // 화면을 떠날 때 제안 미리듣기 타이머와 재생을 안전하게 해제한다.
+    stopContextPreview();
     Recorder.removeListener(fieldListener);
     // Leaving the room (or the app) queues any edited transcript for a quiet Drive upload.
     PendingQueue.flush(this);
@@ -587,6 +593,8 @@ public final class RoomActivity extends ChatBase {
     if (playerBar != null) playerBar.setVisibility(listen ? View.VISIBLE : View.GONE);
     if (editorPanel != null) editorPanel.setVisibility(listen ? View.VISIBLE : View.GONE);
     if (!listen) {
+      // 브리핑 탭으로 옮기면 재생 중이던 제안 미리듣기를 멈춘다.
+      stopContextPreview();
       if (searchRow != null) searchRow.setVisibility(View.GONE);
     }
     if (briefingScroll != null) briefingScroll.setVisibility(listen ? View.GONE : View.VISIBLE);
@@ -2803,17 +2811,23 @@ public final class RoomActivity extends ChatBase {
     if (items == null || items.isEmpty() || isFinishing() || isDestroyed()) return;
     refreshContextButton();
     final Sheet s = Sheet.open(this, "AI 대화 정리 제안", "확실하지 않은 표현은 확인을 받은 뒤 바꿔요.");
-    // 시트를 어떻게 닫았든(적용·넘기기·바깥 터치·뒤로) 상단 버튼을 다시 맞춘다.
-    s.dialog.setOnDismissListener(d -> refreshContextButton());
+    // 시트를 어떻게 닫았든(적용·넘기기·바깥 터치·뒤로) 상단 버튼을 다시 맞추고 미리듣기를 멈춘다.
+    s.dialog.setOnDismissListener(
+        d -> {
+          refreshContextButton();
+          stopContextPreview();
+        });
+    final String raw = doc == null ? "" : doc.raw;
     for (ContextPending.Item it : items) {
       final ContextPending.Item item = it;
       String label = "AI 추천 · " + shorten(it.after, 24);
       String desc = "원문: " + shorten(it.before, 34) + (it.reason.isEmpty() ? "" : " · " + it.reason);
       List<String> actionTexts = new ArrayList<>();
       List<Runnable> actions = new ArrayList<>();
-      String previewText = ContextPending.previewButtonText(it.before, it.after);
+      // 짧은 단어·구절 제안처럼 before/after에 [MM:SS]가 없어도 전사문 본문에서 그 구절이 나온 줄의 시각을 찾는다.
+      String previewText = ContextPending.previewButtonText(it.before, it.after, raw);
       if (previewText != null) {
-        final long previewFrom = ContextPending.previewStartMs(it.before, it.after);
+        final long previewFrom = ContextPending.previewStartMs(it.before, it.after, raw);
         actionTexts.add(previewText);
         actions.add(() -> previewContextSegment(previewFrom));
       }
@@ -3060,6 +3074,17 @@ public final class RoomActivity extends ChatBase {
           if (!ready || player == null || !player.isPlaying() || !playbackVisible) return;
           if (!drag) {
             int pos = player.getCurrentPosition();
+            if (previewEnd > 0 && pos >= previewEnd) {
+              // 미리듣기 10초가 지나면 자동으로 멈춘다(같은 버튼을 다시 누르면 처음부터 다시 듣기).
+              previewStart = -1;
+              previewEnd = -1;
+              player.pause();
+              handler.removeCallbacks(this);
+              seek.setProgress(pos);
+              display(pos);
+              play.setText("▶");
+              return;
+            }
             seek.setProgress(pos);
             display(pos);
           }
@@ -3071,6 +3096,7 @@ public final class RoomActivity extends ChatBase {
 
   boolean start(long ms) {
     previewStart = -1;
+    previewEnd = -1;
     if (drive == null && (localPath == null || !new File(localPath).isFile())) return false;
     if (audio.isEmpty()) {
       toast("일치하는 녹음을 하나로 확인할 수 없어요");
@@ -3113,6 +3139,8 @@ public final class RoomActivity extends ChatBase {
           mp -> {
             handler.removeCallbacks(tick);
             play.setText("▶");
+            previewStart = -1;
+            previewEnd = -1;
             pending = 0;
           });
       boolean playingLocal = false;
@@ -3141,23 +3169,47 @@ public final class RoomActivity extends ChatBase {
     }
   }
 
-  // AI 대화 정리 제안의 ▶ 듣기: 제안 시각 1초 앞부터 톡방 플레이어로 바로 재생한다.
-  // 같은 구간을 듣는 중에 다시 누르면 일시정지(다시 누르면 이어 듣기).
+  // AI 대화 정리 제안의 ▶ 듣기: 제안 시각 2초 앞부터 약 10초 재생하고 자동으로 멈춘다.
+  // 같은 버튼을 다시 누르면 일시정지, 한 번 더 누르면 이어 듣기(토글).
   void previewContextSegment(long fromMs) {
     if (fromMs < 0) return;
     if (audio == null || audio.isEmpty()) {
       toast("일치하는 녹음을 하나로 확인할 수 없어요");
       return;
     }
-    if (ready && player != null && player.isPlaying() && previewStart == fromMs) {
-      player.pause();
-      handler.removeCallbacks(tick);
-      play.setText("▶");
+    boolean samePreview = previewStart == fromMs && previewEnd > 0;
+    if (samePreview && ready && player != null) {
+      if (player.isPlaying()) {
+        player.pause();
+        handler.removeCallbacks(tick);
+        play.setText("▶");
+      } else {
+        if (roomTab != 0) selectRoomTab(0);
+        player.start();
+        handler.removeCallbacks(tick);
+        handler.post(tick);
+        play.setText("Ⅱ");
+      }
       return;
     }
     if (roomTab != 0) selectRoomTab(0);
-    // 실제로 재생/준비를 시작했을 때만 미리듣기 위치를 기억한다(조기 리턴 시 상태 불일치 방지).
-    if (start(fromMs)) previewStart = fromMs;
+    // 실제로 재생/준비를 시작했을 때만 미리듣기 구간을 기억한다(조기 리턴 시 상태 불일치 방지).
+    if (start(fromMs)) {
+      previewStart = fromMs;
+      previewEnd = ContextPending.previewEndMs(fromMs);
+    }
+  }
+
+  // 제안 미리듣기 구간(10초 자동 정지)을 해제한다. 미리듣기 중이면 재생도 멈춘다.
+  void stopContextPreview() {
+    boolean inPreview = previewStart >= 0 || previewEnd > 0;
+    previewStart = -1;
+    previewEnd = -1;
+    if (inPreview && ready && player != null && player.isPlaying()) {
+      player.pause();
+      handler.removeCallbacks(tick);
+      if (play != null) play.setText("▶");
+    }
   }
 
   void resumeAudio() {
@@ -3179,6 +3231,8 @@ public final class RoomActivity extends ChatBase {
 
   void release() {
     handler.removeCallbacks(tick);
+    previewStart = -1;
+    previewEnd = -1;
     ready = false;
     seek.setEnabled(false);
     play.setText("▶");
