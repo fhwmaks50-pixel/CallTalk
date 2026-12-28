@@ -51,6 +51,13 @@ final class NewCallPipeline {
       if (alive.getAsBoolean()) current = fillSummary(c, v, d, txtId, audioName, current);
       if (alive.getAsBoolean() && ContextCorrector.enabled(v.p))
         current = correctContext(c, v, d, txtId, audioName, current);
+      // v1.2.6: 캘린더 약속 연동이 켜져 있을 때만 약속 한 건을 찾아 저장·알림·등록한다(꺼짐이면 아무 일 없음).
+      if (alive.getAsBoolean()) {
+        try {
+          CalendarBridge.afterTranscribe(c, v, txtId, audioName, current, alive);
+        } catch (Exception ignored) {
+        }
+      }
       if (alive.getAsBoolean()) {
         try {
           String title = Transcript.contact(audioName);

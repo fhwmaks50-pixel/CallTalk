@@ -505,6 +505,7 @@ public final class MainActivity extends Activity {
   void settings() {
     driveCard();
     deleteCard();
+    calendarCard();
     boolean lock = locked();
     LinearLayout g = card(t.surface);
     addRow(g, "전부 읽음", newBadgeReadAllSummary(), this::markAllNewRead);
@@ -556,6 +557,129 @@ public final class MainActivity extends Activity {
     addRow(g, "문의하기 / 버그 제보", "GitHub 이슈로 남겨 주세요", () -> openUrl(ISSUES_URL));
     rowDivider(g);
     addRow(g, "☕ 개발자 후원하기", "카카오페이로 응원해 주세요", () -> openUrl(SPONSOR_URL));
+  }
+
+  // ───────────────────────── v1.2.6 캘린더 약속 연동 ─────────────────────────
+
+  static final int CAL_PERM = 55;
+
+  void calendarCard() {
+    LinearLayout card = card(t.surface);
+    label(card, "캘린더 약속 연동");
+    hint(card, "통화에서 약속을 찾아 폰 캘린더에 등록해요. 기본은 꺼져 있고, 켤 때만 캘린더 권한을 요청해요.");
+    final String mode = SettingsStore.calendarMode(p);
+    LinearLayout modes = stack(null, 6);
+    modes.setBackground(bg(t.surfaceAlt, 16));
+    modes.setPadding(dp(10), dp(4), dp(10), dp(4));
+    String[] keys = {
+      CalendarSettings.MODE_OFF, CalendarSettings.MODE_CONFIRM, CalendarSettings.MODE_AUTO
+    };
+    for (final String key : keys) {
+      modes.addView(
+          radioRow(
+              CalendarSettings.modeLabel(key),
+              CalendarSettings.modeDescription(key),
+              key.equals(mode),
+              () -> setCalendarMode(key)));
+    }
+    LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(-1, -2);
+    mlp.topMargin = dp(10);
+    card.addView(modes, mlp);
+    if (CalendarSettings.isOff(mode)) return;
+
+    boolean canRead = CalendarBridge.canRead(this), canWrite = CalendarBridge.canWrite(this);
+    TextView status = text(card, CalendarSettings.permissionStatus(canRead, canWrite, mode), 13, canRead && canWrite ? t.sub : 0xffb5484d, true);
+    status.setPadding(0, dp(10), 0, dp(2));
+    if (!canRead || !canWrite) btn(card, "캘린더 권한 허용", true, this::requestCalendarPermission);
+    hint(card, CalendarBridge.lastDetected(this));
+
+    addSwitchRow(
+        card,
+        "가게·손님 예약 통화 제외",
+        "손님 예약 통화는 개인 캘린더에 넣지 않아요",
+        CalendarSettings.PREF_EXCLUDE_STORE,
+        true);
+    rowDivider(card);
+    addRow(
+        card,
+        "대상 캘린더",
+        CalendarBridge.targetCalendarName(this, p),
+        this::calendarPickerSheet);
+    rowDivider(card);
+    addRow(
+        card,
+        "미리 알림",
+        CalendarSettings.reminderLabel(SettingsStore.calendarReminderMin(p)),
+        this::calendarReminderSheet);
+    btn(card, "1시간 뒤 테스트 일정 등록해 보기", false, this::calendarTestInsert);
+  }
+
+  void setCalendarMode(String mode) {
+    SettingsStore.setCalendarMode(v, mode);
+    rebuild();
+    if (!CalendarSettings.isOff(mode) && !CalendarBridge.canRead(this)) requestCalendarPermission();
+  }
+
+  void requestCalendarPermission() {
+    requestPermissions(CalendarBridge.PERMISSIONS, CAL_PERM);
+  }
+
+  void calendarPickerSheet() {
+    if (!CalendarBridge.canRead(this)) {
+      requestCalendarPermission();
+      return;
+    }
+    List<CalendarBridge.Cal> list = CalendarBridge.calendars(this);
+    Sheet s =
+        Sheet.open(this, "대상 캘린더", "약속을 등록할 캘린더를 골라요 · 쓰기 가능한 캘린더만 보여요");
+    String cur = CalendarBridge.selectedCalendarId(this, p);
+    boolean any = false;
+    for (CalendarBridge.Cal cal : list) {
+      if (!cal.writable) continue;
+      any = true;
+      final String id = cal.id, name = cal.name;
+      s.row(
+          name.isEmpty() ? "캘린더" : name,
+          cal.account,
+          cal.id.equals(cur) ? "선택됨" : null,
+          Sheet.MINT,
+          () -> {
+            SettingsStore.setCalendarTarget(v, id, name);
+            rebuild();
+          });
+    }
+    if (!any) s.caption("쓰기 가능한 캘린더가 없어요 · 캘린더 앱에서 계정을 한 번 열어 주세요");
+  }
+
+  void calendarReminderSheet() {
+    Sheet s = Sheet.open(this, "미리 알림", "약속 시간 전에 미리 알려 줘요");
+    int cur = SettingsStore.calendarReminderMin(p);
+    for (final int min : CalendarSettings.REMINDER_OPTIONS) {
+      s.row(
+          CalendarSettings.reminderLabel(min),
+          null,
+          min == cur ? "선택됨" : null,
+          Sheet.MINT,
+          () -> {
+            SettingsStore.setCalendarReminderMin(v, min);
+            rebuild();
+          });
+    }
+  }
+
+  void calendarTestInsert() {
+    if (!CalendarBridge.canWrite(this)) {
+      requestCalendarPermission();
+      return;
+    }
+    confirm(
+        "테스트 일정 등록",
+        "1시간 뒤에 '녹음업톡 캘린더 테스트' 일정을 대상 캘린더에 등록해 볼게요 · 잘못되면 캘린더 앱에서 지우면 돼요.",
+        () -> {
+          long id = CalendarBridge.insertTest(this, v);
+          if (id > 0) toast("테스트 일정을 등록했어요 · 캘린더 앱에서 확인해 보세요");
+          else toast("테스트 일정을 등록하지 못했어요 · 캘린더 권한과 대상 캘린더를 확인해 주세요");
+        });
   }
 
   // ───────────────────────── 빠른 로딩 (전사 미리 받기) ─────────────────────────

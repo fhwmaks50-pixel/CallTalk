@@ -11,6 +11,7 @@ import android.text.style.BackgroundColorSpan;
 import android.view.*;
 import android.widget.*;
 import java.io.*;
+import java.time.LocalDate;
 import java.util.*;
 import java.util.regex.*;
 import okhttp3.*;
@@ -1047,6 +1048,8 @@ public final class RoomActivity extends ChatBase {
     if (briefingContent == null) return;
     briefingContent.removeAllViews();
     briefingContent.setBackgroundColor(theme.bg);
+    // v1.2.6: 통화에서 찾은 약속 카드(📅 제목 · 날짜 시간) — 후보가 있을 때만 보인다.
+    addCalendarCard();
     if (!RoomTabs.briefable(doc == null ? 0 : doc.lines.size())) {
       briefingContent.addView(
           briefingCard(
@@ -1076,6 +1079,133 @@ public final class RoomActivity extends ChatBase {
     addBriefTemplateChips();
     if (Briefing.TEMPLATE_DEFAULT.equals(briefTemplate)) renderDefaultBriefing();
     else renderTemplateBriefing(briefTemplate);
+  }
+
+  // ── v1.2.6 약속 캘린더 카드 ─────────────────────────────────────────
+
+  static final int CAL_INSERT = 776;
+  String pendingCalendarKey;
+
+  String calendarAudioName() {
+    if (!audio.isEmpty() && (audio.startsWith("/") || audio.contains("/"))) {
+      return new File(audio).getName();
+    }
+    if (!driveAudioName.isEmpty()) return driveAudioName;
+    return audio;
+  }
+
+  void addCalendarCard() {
+    if (briefingContent == null) return;
+    CalendarStore.Record rec = CalendarStore.find(this, id, calendarAudioName());
+    if (rec == null || rec.event == null) return;
+    if (CalendarStoreData.STATUS_IGNORED.equals(rec.status)) return;
+    final CalendarStore.Record record = rec;
+    LocalDate anchor = CalendarDates.parseIso(rec.anchor);
+    LinearLayout card = box(false);
+    android.graphics.drawable.GradientDrawable g = shape(theme.surface, 18);
+    g.setStroke(Math.max(1, dp(1)), theme.hairline);
+    card.setBackground(g);
+    card.setPadding(dp(16), dp(14), dp(16), dp(14));
+    TextView title = new TextView(this);
+    title.setText(rec.event.displayLine(anchor));
+    title.setTextSize(16);
+    title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+    title.setTextColor(theme.ink);
+    title.setLineSpacing(dp(3), 1f);
+    card.addView(title);
+    StringBuilder sub = new StringBuilder(rec.event.confidenceLabel());
+    if (!rec.event.location.isEmpty()) sub.append(" · ").append(rec.event.location);
+    if (!rec.event.memo.isEmpty()) sub.append("\n").append(shorten(rec.event.memo, 120));
+    TextView caption = new TextView(this);
+    caption.setText(sub.toString());
+    caption.setTextSize(12);
+    caption.setTextColor(theme.sub);
+    caption.setLineSpacing(dp(2), 1f);
+    LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(-1, -2);
+    clp.topMargin = dp(5);
+    card.addView(caption, clp);
+
+    String status = rec.status == null ? "" : rec.status;
+    if (CalendarStoreData.STATUS_SUGGESTED.equals(status)) {
+      LinearLayout row = box(true);
+      TextView add = briefChip("캘린더 등록", true, () -> registerCalendarFromCard(record));
+      add.setContentDescription("캘린더 등록");
+      row.addView(add, new LinearLayout.LayoutParams(0, -2, 1));
+      TextView skip = briefChip("무시", false, () -> ignoreCalendarCandidate(record));
+      skip.setContentDescription("이 약속 무시");
+      LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(0, -2, 1);
+      slp.leftMargin = dp(6);
+      row.addView(skip, slp);
+      LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
+      rlp.topMargin = dp(10);
+      card.addView(row, rlp);
+    } else if (CalendarStoreData.STATUS_REGISTERED.equals(status)) {
+      LinearLayout row = box(true);
+      final long eventId = rec.eventId;
+      TextView view = briefChip("등록됨 · 보기", true, () -> openCalendarEvent(eventId));
+      view.setContentDescription("캘린더에서 등록된 약속 보기");
+      row.addView(view, new LinearLayout.LayoutParams(0, -2, 1));
+      LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
+      rlp.topMargin = dp(10);
+      card.addView(row, rlp);
+    } else if (CalendarStoreData.STATUS_DUPLICATE.equals(status)) {
+      LinearLayout row = box(true);
+      TextView dup = new TextView(this);
+      dup.setText("이미 캘린더에 비슷한 약속이 있어요");
+      dup.setTextSize(12);
+      dup.setTextColor(theme.sub);
+      row.addView(dup, new LinearLayout.LayoutParams(0, -2, 1));
+      TextView skip = briefChip("무시", false, () -> ignoreCalendarCandidate(record));
+      row.addView(skip);
+      LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(-1, -2);
+      rlp.topMargin = dp(10);
+      card.addView(row, rlp);
+    }
+    briefingContent.addView(card, cardLp(true));
+  }
+
+  void registerCalendarFromCard(CalendarStore.Record rec) {
+    Vault v = new Vault(this);
+    if (!CalendarBridge.canWrite(this)) {
+      pendingCalendarKey = rec.key;
+      try {
+        startActivityForResult(
+            CalendarBridge.insertIntent(rec.event, SettingsStore.calendarReminderMin(v.p)), CAL_INSERT);
+      } catch (Exception e) {
+        toast("캘린더 앱을 열 수 없어요 · 캘린더 권한을 허용해 주세요");
+      }
+      return;
+    }
+    CalendarBridge.Outcome out = CalendarBridge.registerNow(this, v, rec);
+    if (out == null) {
+      toast("캘린더에 등록하지 못했어요 · 캘린더 권한과 대상 캘린더를 확인해 주세요");
+      return;
+    }
+    if (CalendarStoreData.STATUS_REGISTERED.equals(out.status)) {
+      CalendarBridge.cancelNotice(this, rec.key);
+      toast("캘린더에 등록했어요 · 캘린더 앱에서 확인해 보세요");
+    } else if (CalendarStoreData.STATUS_DUPLICATE.equals(out.status)) {
+      toast("이미 캘린더에 비슷한 약속이 있어요 · 확인해 보세요");
+    }
+    if (roomTab == 1) renderBriefing();
+  }
+
+  void ignoreCalendarCandidate(CalendarStore.Record rec) {
+    CalendarBridge.ignore(this, rec.key);
+    toast("이 통화의 약속 제안을 무시했어요 · 다시 제안하지 않아요");
+    if (roomTab == 1) renderBriefing();
+  }
+
+  void openCalendarEvent(long eventId) {
+    try {
+      Intent i =
+          eventId > 0
+              ? CalendarBridge.viewIntent(eventId)
+              : new Intent(Intent.ACTION_VIEW, android.provider.CalendarContract.CONTENT_URI);
+      startActivity(i);
+    } catch (Exception e) {
+      toast("캘린더 앱을 열 수 없어요 · 캘린더 앱이 설치돼 있는지 확인해 주세요");
+    }
   }
 
   // 브리핑 탭 안의 템플릿 세그먼트: 기본 | 회의록 | 인터뷰
@@ -2402,6 +2532,17 @@ public final class RoomActivity extends ChatBase {
   @Override
   protected void onActivityResult(int request, int result, Intent data) {
     super.onActivityResult(request, result, data);
+    if (request == CAL_INSERT) {
+      String key = pendingCalendarKey;
+      pendingCalendarKey = null;
+      if (result == RESULT_OK && key != null && !key.isEmpty()) {
+        CalendarStore.setStatus(this, key, CalendarStoreData.STATUS_REGISTERED, 0, "");
+        CalendarBridge.cancelNotice(this, key);
+        toast("캘린더에 등록했어요 · 캘린더 앱에서 확인해 보세요");
+        if (roomTab == 1) renderBriefing();
+      }
+      return;
+    }
     if (request != BG_PICK) return;
     if (result != RESULT_OK || data == null || data.getData() == null) return;
     Uri uri = data.getData();
@@ -3046,6 +3187,8 @@ public final class RoomActivity extends ChatBase {
     }
     KeyOverlay.offerClipboardKey(this);
     refreshContextButton();
+    // 알림에서 등록·삭제한 결과가 브리핑 탭 약속 카드에 바로 반영되게 한다.
+    if (roomTab == 1) renderBriefing();
   }
 
   // 교정 알림으로 다른 통화를 열 때 기존 화면이 재사용되면 새 통화로 다시 시작한다.
